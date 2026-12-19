@@ -1,4 +1,19 @@
 
+// ============ MIS PORTAL v7.28 — LOGIN TOKENS + SCOPING FIXES (2026-12-19) ============
+// The server no longer trusts a username the browser sends. On login,
+// authenticateUser issues a random token (two UUIDs joined); the browser
+// sends that token as the FIRST argument of every protected function and
+// the server derives the caller (username + UserType + REC_ID) from the
+// token only — see requireToken_ below. Tokens live 12 hours (absolute),
+// one per device; logout / deactivation / password change revoke them.
+// Deploy order for THIS version is REVERSED: HTML v7.31 first, then this
+// GS. Deploying this GS first locks the school out until the HTML lands.
+// Companion fix: getSheetData never returns the Users Password column;
+// User Edit fetches one password via getUserPasswordForEdit instead.
+// Passwords themselves are unchanged (no hashing change, user decision
+// 2026-10-17). "Remember Me" is unchanged. Sessions is a lazy sheet:
+// created by the first login, never by setupSpreadsheet().
+
 function doGet() {
   return HtmlService.createHtmlOutputFromFile('index')
     .setTitle('Admin Dashboard')
@@ -13,6 +28,13 @@ function authenticateUser(username, password) {
     if (!usersSheet) throw new Error('Users sheet not found');
     
     var data = usersSheet.getDataRange().getValues();
+
+    // v7.27: max 5 failed logins per username per 15 minutes. A refusal
+    // here is a returned message (not a throw) so it reaches the login
+    // screen verbatim, like the inactive-account message below.
+    if (loginRateLimited_(username)) {
+      return { success: false, message: 'Too many failed login attempts. Please wait 15 minutes and try again.' };
+    }
     
     // 🔑 Extract REC_ID from password prefix
     var recIdFromPassword = '';
@@ -56,8 +78,22 @@ var recInfo = getRecInfo_(userRecId);
         try { maybeAutoStructureCheck_('Portal', PORTAL_STRUCTURE_SCHEMA_); } catch (e) {}
 
 
+        // v7.27: a good login clears the failed-login count and mints
+        // one token for this device. If the token cannot be issued the
+        // login fails outright — a session without a token could do
+        // nothing afterwards.
+        clearLoginFailures_(username);
+        var token = '';
+        try {
+          token = issueToken_(ss, username, String(data[i][2] || ''), userRecId);
+        } catch (tokErr) {
+          Logger.log('issueToken_ failed: ' + tokErr.message);
+          return { success: false, message: 'Login failed. Please try again.' };
+        }
+
         return {
           success: true,
+          token: token,
           user: {
             canDeleteUsers: canDeleteUsersCol !== -1 ? (data[i][canDeleteUsersCol] || 'No') : 'No', 
             Username: data[i][0],
@@ -77,6 +113,7 @@ LB_Name: recInfo.LB,
         };
       }
     }
+    recordLoginFailure_(username);
     return { success: false, message: 'Invalid credentials or insufficient permissions' };
   } catch (e) {
     Logger.log('Authentication error: ' + e.message);
@@ -84,18 +121,14 @@ LB_Name: recInfo.LB,
   }
 }
 
-// ============ v7.8: CALLER GATE (Fix 1) ============
+// ============ v7.8: CALLER GATE (Fix 1), v7.27: TOKEN (see top) ============
 // The portal login is a custom username/password check against the Users
 // sheet (authenticateUser above) — NOT Google sign-in — so
 // Session.getActiveUser() cannot prove who is calling a write function.
-// The strongest check available without redesigning login is: the caller
-// name the client sends must belong to a Users row whose UserType is
-// admin or superadmin. That stops a teacher (or an unknown name) calling
-// a write function directly.
-// Residual gap, stated plainly: a direct caller who knows a valid admin
-// username can still act as that admin, because the server never sees a
-// password proof on write calls. Closing that needs a login-issued token
-// (minted at login, sent on every write, validated server-side).
+// v7.27 closes the old gap: authenticateUser mints a login token and
+// every protected function derives its caller from that token via
+// requireToken_ (never from a name the client sends). A direct caller
+// who merely knows an admin username can no longer act as that admin.
 const ADMIN_USER_TYPES = ['admin', 'superadmin'];
 const ALLOWED_USER_TYPES = ['admin', 'teacher', 'superadmin'];
 // The 24 tab keys the portal UI offers in the allowedTabs picker
@@ -105,39 +138,364 @@ const ALLOWED_USER_TYPES = ['admin', 'teacher', 'superadmin'];
 const ALLOWED_TABS = ['users', 'user_permissions', 'class_sections', 'previous_date_permissions', 'outage_permissions', 'sheet_structure', 'teacher_assignments', 'terms', 'class_terms', 'student_data', 'student_attendance', 'student_reports', 'audit_reports', 'attendance_reports', 'monthly_bar_report', 'access_hours_report', 'daily_hours_report', 'itreb_report', 'batch_hours_log', 'attendance_correction', 'attendance_correction_log', 'qr_management', 'reserve_codes', 'hours_setup', 'hour_categories', 'transfer_certificates', 'leaving_reasons', 'countries', 'rec_names'];
 const ADMIN_ONLY_MSG = 'Only an admin can make this change.';
 
-// Look up a caller by username in the Users sheet. Returns
-// { username, userType, recId } or null when there is no such user.
-function getCallerUser_(ss, username) {
+// Refuse unless the token caller is an admin/superadmin. v7.27: the
+// caller comes from the login token (requireToken_ has already proved
+// it) — never from a name the client sends. Returns { ok: true, caller }
+// or { ok: false, error: { success: false, message } }.
+function requireAdminCaller_(caller) {
+  if (!caller || !caller.username) return { ok: false, error: { success: false, message: 'User not found. Please re-login.' } };
+  if (ADMIN_USER_TYPES.indexOf(caller.userType) === -1) {
+    return { ok: false, error: { success: false, message: ADMIN_ONLY_MSG } };
+  }
+  return { ok: true, caller: caller };
+}
+
+// ============ LOGIN TOKENS (v7.27) ============
+// Token issue / verify / revoke. The Sessions sheet holds ONLY the
+// SHA-256 hex of each token — never the token itself — so a sheet reader
+// gets hashes, not usable tokens. CacheService mirrors each token
+// ('tok_' + hash -> caller JSON, 21600s) for fast verify. Verify is
+// LOCK-FREE (read-only): the 30-simultaneous-executions ceiling is
+// shared across all 65 schools, so verification must not serialize calls.
+// Expiry follows the prev-perm Granted_At/Expires_At pattern: the sheet
+// value may be a Date or a date string, parsed the same way, and the
+// stored strings are written with TC_TZ.
+const SESSION_EXPIRED_MSG = 'Session expired. Please log in again.';
+const TOKEN_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours absolute, no sliding expiry.
+const TOKEN_CACHE_SECONDS = 21600; // 6h, the CacheService maximum (cache mirror only; session life is TOKEN_TTL_MS = 12h).
+const SESSIONS_SHEET = 'Sessions';
+const SESSION_HEADERS = ['Token_Hash', 'Username', 'UserType', 'REC_ID', 'Issued_At', 'Expires_At'];
+const TOKEN_DATE_FMT = 'yyyy-MM-dd HH:mm:ss';
+const LOGIN_FAIL_LIMIT = 5; // max 5 failed logins per username per 15 minutes.
+const LOGIN_FAIL_WINDOW_MS = 15 * 60 * 1000;
+
+function tokenHash_(token) {
+  const bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, String(token || ''));
+  let hex = '';
+  for (let i = 0; i < bytes.length; i++) {
+    let v = bytes[i];
+    if (v < 0) v += 256;
+    hex += ('0' + v.toString(16)).slice(-2);
+  }
+  return hex;
+}
+
+function sessionCache_() { return CacheService.getScriptCache(); }
+
+// Lazily create the Sessions sheet (headers + frozen row) on first login.
+// Never called from setupSpreadsheet().
+function getOrCreateSessionsSheet_(ss) {
+  let sheet = ss.getSheetByName(SESSIONS_SHEET);
+  if (!sheet) {
+    sheet = ss.insertSheet(SESSIONS_SHEET);
+    sheet.appendRow(SESSION_HEADERS);
+    sheet.setFrozenRows(1);
+    SpreadsheetApp.flush();
+  }
+  return sheet;
+}
+
+// Issue one token for a successful login. Returns the raw token (sent to
+// the browser once, in the login response); only its hash is stored.
+function issueToken_(ss, username, userType, recId) {
+  const token = Utilities.getUuid() + Utilities.getUuid();
+  const hash = tokenHash_(token);
+  const now = new Date();
+  const exp = new Date(now.getTime() + TOKEN_TTL_MS);
+  const sheet = getOrCreateSessionsSheet_(ss);
+  sheet.appendRow([
+    hash,
+    String(username || ''),
+    String(userType || ''),
+    String(recId || ''),
+    Utilities.formatDate(now, TC_TZ, TOKEN_DATE_FMT),
+    Utilities.formatDate(exp, TC_TZ, TOKEN_DATE_FMT)
+  ]);
+  try {
+    sessionCache_().put('tok_' + hash, JSON.stringify({
+      username: String(username || ''),
+      userType: String(userType || ''),
+      recId: String(recId || ''),
+      exp: exp.getTime()
+    }), TOKEN_CACHE_SECONDS);
+  } catch (e) {}
+  return token;
+}
+
+// Parse a Sessions-sheet date: a Date object, or a 'yyyy-MM-dd HH:mm:ss'
+// string (TC_TZ wall time). null when unparseable — never throws.
+function parseSessionDate_(v) {
+  if (v instanceof Date) return isNaN(v.getTime()) ? null : v;
+  if (v === null || v === undefined) return null;
+  const s = String(v).trim();
+  if (!s) return null;
+  let d = new Date(s);
+  if (isNaN(d.getTime())) d = new Date(s.replace(' ', 'T'));
+  return isNaN(d.getTime()) ? null : d;
+}
+
+// Verify a token (lock-free). Returns the caller
+// { username, userType, recId, tokenHash } or throws
+// 'Session expired. Please log in again.' on missing / bad / expired.
+function requireToken_(token) {
+  const t = String(token || '').trim();
+  if (!t) throw new Error(SESSION_EXPIRED_MSG);
+  const hash = tokenHash_(t);
+  const nowMs = new Date().getTime();
+  // Cache first.
+  try {
+    const cached = sessionCache_().get('tok_' + hash);
+    if (cached) {
+      const c = JSON.parse(cached);
+      if (c && c.exp && nowMs < Number(c.exp)) {
+        return {
+          username: String(c.username || ''),
+          userType: String(c.userType || ''),
+          recId: String(c.recId || ''),
+          tokenHash: hash
+        };
+      }
+      try { sessionCache_().remove('tok_' + hash); } catch (e2) {}
+    }
+  } catch (e) {}
+  // Then the Sessions sheet (and re-cache on a hit).
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss ? ss.getSheetByName(SESSIONS_SHEET) : null;
+  if (!sheet) throw new Error(SESSION_EXPIRED_MSG);
+  const data = sheet.getDataRange().getValues();
+  if (data.length < 2) throw new Error(SESSION_EXPIRED_MSG);
+  const h = data[0];
+  const hashCol = h.indexOf('Token_Hash');
+  const userCol = h.indexOf('Username');
+  const typeCol = h.indexOf('UserType');
+  const recCol = h.indexOf('REC_ID');
+  const expCol = h.indexOf('Expires_At');
+  if (hashCol === -1 || expCol === -1) throw new Error(SESSION_EXPIRED_MSG);
+  for (let i = 1; i < data.length; i++) {
+    if (String(data[i][hashCol] || '').trim() !== hash) continue;
+    const exp = parseSessionDate_(expCol !== -1 ? data[i][expCol] : '');
+    if (!exp || nowMs >= exp.getTime()) throw new Error(SESSION_EXPIRED_MSG);
+    const caller = {
+      username: userCol !== -1 ? String(data[i][userCol] || '').trim() : '',
+      userType: typeCol !== -1 ? String(data[i][typeCol] || '').trim() : '',
+      recId: recCol !== -1 ? String(data[i][recCol] || '').trim() : '',
+      tokenHash: hash
+    };
+    try {
+      sessionCache_().put('tok_' + hash, JSON.stringify({
+        username: caller.username,
+        userType: caller.userType,
+        recId: caller.recId,
+        exp: exp.getTime()
+      }), TOKEN_CACHE_SECONDS);
+    } catch (e) {}
+    return caller;
+  }
+  throw new Error(SESSION_EXPIRED_MSG);
+}
+
+// Delete one token's session row + cache entry. Never throws (logout is
+// idempotent — logging out twice, or with a dead token, still succeeds).
+function revokeToken_(token) {
+  try {
+    const t = String(token || '').trim();
+    if (!t) return;
+    const hash = tokenHash_(t);
+    try { sessionCache_().remove('tok_' + hash); } catch (e) {}
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const sheet = ss ? ss.getSheetByName(SESSIONS_SHEET) : null;
+    if (!sheet) return;
+    const data = sheet.getDataRange().getValues();
+    if (data.length < 2) return;
+    const h = data[0];
+    const hashCol = h.indexOf('Token_Hash');
+    if (hashCol === -1) return;
+    for (let i = data.length - 1; i >= 1; i--) {
+      if (String(data[i][hashCol] || '').trim() === hash) sheet.deleteRow(i + 1);
+    }
+  } catch (e) {}
+}
+
+// Delete ALL session rows for one user + their cache entries, so every
+// device stops working at once. Used on deactivation, password change
+// and user deletion. Residual (brief): a deactivation done by editing
+// the sheet directly bypasses the app, so that token lives until its
+// 12h expiry.
+function revokeAllSessionsForUser_(ss, username, recId) {
   const name = String(username || '').trim();
-  if (!name) return null;
+  // v7.28: sessions are revoked for username + school only — the same
+  // username at another school keeps its tokens.
+  const scopeRec = String(recId || '').trim();
+  if (!name || !ss) return;
+  try {
+    const sheet = ss.getSheetByName(SESSIONS_SHEET);
+    if (!sheet) return;
+    const data = sheet.getDataRange().getValues();
+    if (data.length < 2) return;
+    const h = data[0];
+    const hashCol = h.indexOf('Token_Hash');
+    const userCol = h.indexOf('Username');
+    const recCol = h.indexOf('REC_ID'); // v7.28: school scope (see above)
+    if (hashCol === -1 || userCol === -1 || recCol === -1) return;
+    const cache = sessionCache_();
+    for (let i = data.length - 1; i >= 1; i--) {
+      if (String(data[i][userCol] || '').trim() === name &&
+          String(data[i][recCol] || '').trim() === scopeRec) {
+        try { cache.remove('tok_' + String(data[i][hashCol] || '').trim()); } catch (e) {}
+        sheet.deleteRow(i + 1);
+      }
+    }
+  } catch (e) {
+    Logger.log('revokeAllSessionsForUser_: ' + e.message);
+  }
+}
+
+// The caller's full Users row, keyed by header name — for the token
+// caller only (flags such as student_delete / canDeleteUsers are not in
+// the token). Never called with a client-sent username.
+function getCallerUserRow_(ss, username, recId) {
+  const name = String(username || '').trim();
+  // v7.28: the caller's row is username + token school — never the first
+  // same-username row of another school.
+  const scopeRec = String(recId || '').trim();
+  if (!name || !ss) return null;
   const usersSheet = ss.getSheetByName('Users');
   if (!usersSheet) return null;
   const userData = usersSheet.getDataRange().getValues();
   if (!userData.length) return null;
   const headers = userData[0] || [];
-  const typeCol = headers.indexOf('UserType');
-  const recCol = headers.indexOf('REC_ID');
+  const recCol = headers.indexOf('REC_ID'); // v7.28: school scope (see above)
   for (let i = 1; i < userData.length; i++) {
-    if (String(userData[i][0] || '').trim() === name) {
-      return {
-        username: name,
-        userType: typeCol !== -1 ? String(userData[i][typeCol] || '').trim() : '',
-        recId: recCol !== -1 ? String(userData[i][recCol] || '').trim() : ''
-      };
+    if (String(userData[i][0] || '').trim() === name &&
+        recCol !== -1 && String(userData[i][recCol] || '').trim() === scopeRec) {
+      const row = {};
+      headers.forEach(function (h, j) { row[h] = userData[i][j]; });
+      row._rowNumber = i + 1;
+      return row;
     }
   }
   return null;
 }
 
-// Refuse unless the caller is a Users row with UserType admin or superadmin.
-// Returns { ok: true, caller } or { ok: false, error: { success: false, message } }.
-function requireAdminCaller_(ss, username) {
-  const caller = getCallerUser_(ss, username);
-  if (!caller) return { ok: false, error: { success: false, message: 'User not found. Please re-login.' } };
-  if (ADMIN_USER_TYPES.indexOf(caller.userType) === -1) {
-    return { ok: false, error: { success: false, message: ADMIN_ONLY_MSG } };
+// A requested REC_ID is valid only when it is blank (defaults to the
+// caller's school) or equal to the caller's school. A token never
+// crosses schools — for every admin, superadmin included (brief
+// decision 5; the addStudent O1 precedent). Throws on mismatch.
+// v7.28: a caller with a blank school fails closed too — any requested
+// school is a mismatch for them, and a blank request resolves to blank
+// (the read filters below then match blank-REC rows only, never all).
+function effectiveRecId_(caller, requestedRecId) {
+  const req = String(requestedRecId || '').trim();
+  const own = String(caller && caller.recId ? caller.recId : '').trim();
+  if (req && req !== own) {
+    throw new Error('This record belongs to another school. You can only work with records of your own school.');
   }
-  return { ok: true, caller: caller };
+  return req || own;
+}
+
+// Build the login-response user object for a Users row (same shape as
+// authenticateUser returns). null when the user is missing or Inactive.
+function buildLoginUser_(ss, username, recId) {
+  // v7.28: username + token school — the same username at another
+  // school must not lend its school/type/flags to this session.
+  const scopeRec = String(recId || '').trim();
+  const usersSheet = ss.getSheetByName('Users');
+  if (!usersSheet) return null;
+  const data = usersSheet.getDataRange().getValues();
+  if (data.length < 2) return null;
+  const headers = data[0] || [];
+  const col = function (name) { return headers.indexOf(name); };
+  const statusCol = col('Status');
+  for (let i = 1; i < data.length; i++) {
+    if (String(data[i][0] || '').trim() !== String(username || '').trim()) continue;
+    const recId = col('REC_ID') !== -1 ? String(data[i][col('REC_ID')] || '').trim() : '';
+    if (recId !== scopeRec) continue; // v7.28: other school's row — keep looking
+    const status = statusCol !== -1 ? String(data[i][statusCol] || '').trim() : '';
+    if (status.toLowerCase() === 'inactive') return null;
+    const recInfo = getRecInfo_(recId);
+    const val = function (name, def) {
+      const c = col(name);
+      return c !== -1 ? (data[i][c] || def) : def;
+    };
+    return {
+      canDeleteUsers: val('canDeleteUsers', 'No'),
+      Username: data[i][0],
+      UserType: val('UserType', ''),
+      Teacher_Name: val('Teacher_Name', ''),
+      student_delete: val('student_delete', 'No'),
+      canQueryAttendance: val('canQueryAttendance', 'No'),
+      canDownload: val('canDownload', 'No'),
+      canAmendSIRN: val('canAmendSIRN', 'No'),
+      canCorrectAttendance: val('canCorrectAttendance', 'No'),
+      REC_ID: recId,
+      REC_Name: recInfo.REC_Name,
+      LB_Name: recInfo.LB,
+      allowedTabs: val('allowedTabs', 'users,user_permissions,class_sections,previous_date_permissions,teacher_assignments,student_data,student_attendance,qr_management,reserve_codes')
+    };
+  }
+  return null;
+}
+
+// Light session check for page load / refresh: valid -> the user object
+// (same shape as login), invalid -> success:false. Never throws.
+function validateSession(token) {
+  try {
+    const caller = requireToken_(token);
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const user = buildLoginUser_(ss, caller.username, caller.recId); // v7.28: token school
+    if (!user) return { success: false, message: 'User not found. Please log in again.' };
+    return { success: true, user: user };
+  } catch (e) {
+    return { success: false, message: SESSION_EXPIRED_MSG };
+  }
+}
+
+// Cancel one device's token. Never throws.
+function logout(token) {
+  revokeToken_(token);
+  return { success: true, message: 'Logged out.' };
+}
+
+// ---- Login rate limit (v7.27): max 5 failed logins per username per
+// 15 minutes, counted in CacheService. All failures are swallowed, so
+// a cache error can never break login.
+function loginFailKey_(username) {
+  return 'loginfail_' + String(username || '').trim().toLowerCase();
+}
+
+function loginRateLimited_(username) {
+  try {
+    const cache = sessionCache_();
+    const raw = cache.get(loginFailKey_(username));
+    if (!raw) return false;
+    let rec = null;
+    try { rec = JSON.parse(raw); } catch (e) { rec = null; }
+    if (!rec) return false;
+    if (new Date().getTime() - Number(rec.start || 0) > LOGIN_FAIL_WINDOW_MS) {
+      try { cache.remove(loginFailKey_(username)); } catch (e2) {}
+      return false;
+    }
+    return Number(rec.count || 0) >= LOGIN_FAIL_LIMIT;
+  } catch (e) {
+    return false;
+  }
+}
+
+function recordLoginFailure_(username) {
+  try {
+    const cache = sessionCache_();
+    const key = loginFailKey_(username);
+    const now = new Date().getTime();
+    let rec = null;
+    try { rec = cache.get(key) ? JSON.parse(cache.get(key)) : null; } catch (e) { rec = null; }
+    if (!rec || now - Number(rec.start || 0) > LOGIN_FAIL_WINDOW_MS) rec = { count: 0, start: now };
+    rec.count = Number(rec.count || 0) + 1;
+    cache.put(key, JSON.stringify(rec), 900); // 15 minutes.
+  } catch (e) {}
+}
+
+function clearLoginFailures_(username) {
+  try { sessionCache_().remove(loginFailKey_(username)); } catch (e) {}
 }
 
 function getRecInfo_(recId) {
@@ -376,34 +734,38 @@ function getActiveCountries_(ss) {
 
 // Client-facing, admin-gated: ACTIVE leaving reasons / countries only.
 // These are what the Deactivate popup offers.
-function getLeavingReasons(currentUsername) {
+function getLeavingReasons(token, currentUsername) {
+  const caller = requireToken_(token);
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const gate = requireAdminCaller_(ss, currentUsername);
+  const gate = requireAdminCaller_(caller);
   if (!gate.ok) return gate.error;
   return getManagedRows_(ss, LEAVING_REASONS_SHEET, true).filter(function (r) {
     return isActiveFlag_(r.Is_Active);
   });
 }
 
-function getCountries(currentUsername) {
+function getCountries(token, currentUsername) {
+  const caller = requireToken_(token);
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const gate = requireAdminCaller_(ss, currentUsername);
+  const gate = requireAdminCaller_(caller);
   if (!gate.ok) return gate.error;
   return getActiveCountries_(ss);
 }
 
 // Client-facing, admin-gated: ALL rows (active + inactive) for the
 // management screens, so an admin can re-activate a switched-off row.
-function getLeavingReasonsAll(currentUsername) {
+function getLeavingReasonsAll(token, currentUsername) {
+  const caller = requireToken_(token);
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const gate = requireAdminCaller_(ss, currentUsername);
+  const gate = requireAdminCaller_(caller);
   if (!gate.ok) return gate.error;
   return getManagedRows_(ss, LEAVING_REASONS_SHEET, true);
 }
 
-function getCountriesAll(currentUsername) {
+function getCountriesAll(token, currentUsername) {
+  const caller = requireToken_(token);
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const gate = requireAdminCaller_(ss, currentUsername);
+  const gate = requireAdminCaller_(caller);
   if (!gate.ok) return gate.error;
   return getManagedRows_(ss, COUNTRIES_SHEET, true);
 }
@@ -626,7 +988,8 @@ function getRecNamesList_() {
 }
 
 // Client-facing: the REC list for the Transfer destination dropdown.
-function getRecNames() {
+function getRecNames(token) {
+  const caller = requireToken_(token);
   return getRecNamesList_();
 }
 
@@ -965,7 +1328,7 @@ function hasAnyTc_(ss, globalId, stdId, recId) {
 // All Transfer_Certificates rows for one school ('' = all schools, superadmin).
 // Reads the sheet directly: Error rows have a blank TC_Number, so the
 // usual getSheetData first-column check would drop them.
-function getTransferCertificates(recId) {
+function getTransferCertificatesInternal_(recId) {
   try {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     const sheet = ss.getSheetByName(TC_SHEET);
@@ -978,8 +1341,9 @@ function getTransferCertificates(recId) {
     for (let i = 1; i < data.length; i++) {
       const hasAny = data[i].some(function (v) { return v !== '' && v !== null && v !== undefined; });
       if (!hasAny) continue;
-      if (recCol !== -1 && recId) {
-        if (String(data[i][recCol] || '').trim() !== String(recId).trim()) continue;
+      // v7.28: blank recId = blank-REC rows only, never all schools.
+      if (recCol !== -1) {
+        if (String(data[i][recCol] || '').trim() !== String(recId || '').trim()) continue;
       }
       const row = {};
       for (let j = 0; j < headers.length; j++) {
@@ -994,6 +1358,12 @@ function getTransferCertificates(recId) {
     Logger.log('Failed to fetch transfer certificates: ' + e.message);
     throw new Error('Failed to fetch transfer certificates: ' + e.message);
   }
+}
+
+// v7.27: token-first wrapper.
+function getTransferCertificates(token, recId) {
+  const caller = requireToken_(token);
+  return getTransferCertificatesInternal_(effectiveRecId_(caller, recId));
 }
 
 // One certificate's data: the TC row (snapshot), the student row, the
@@ -1097,7 +1467,7 @@ function buildTcAttendanceHistory_(ss, stdId, recId, classSection, joinDate, lea
   // carries only the Term_ID.)
   const termNamesById = {};
   try {
-    getActiveTerms().forEach(function (t) {
+    getActiveTermsInternal_().forEach(function (t) {
       termNamesById[String(t.Term_ID || '').trim()] = String(t.Term_Name || t.Term_ID || '').trim();
     });
   } catch (e) {}
@@ -1124,7 +1494,8 @@ function buildTcAttendanceHistory_(ss, stdId, recId, classSection, joinDate, lea
   return { attendance: attendance, lastDayOfAttendance: lastPresent ? termDateKey_(lastPresent) : '' };
 }
 
-function getTransferCertificateData(tcNumberOrRow) {
+function getTransferCertificateData(token, tcNumberOrRow) {
+  const caller = requireToken_(token);
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const sheet = ss.getSheetByName(TC_SHEET);
   if (!sheet) throw new Error('Transfer_Certificates sheet not found');
@@ -1169,6 +1540,11 @@ function getTransferCertificateData(tcNumberOrRow) {
       }
     }
   }
+  // v7.27: a certificate belongs to its issuing school — a token from
+  // another school cannot open it (same 'not found' message, so the
+  // existence of another school's TC is not leaked).
+  // v7.28: blank-school caller fails closed here too (was fail-open).
+  if (tc.REC_ID && String(tc.REC_ID).trim() !== String(caller.recId || '').trim()) throw new Error('Transfer certificate not found: ' + key);
   const rec = getRecInfo_(tc.REC_ID);
   // Attendance history: the term resolution below (stored Term_ID when it
   // still covers the class-section, else the term covering the leaving
@@ -1248,9 +1624,11 @@ function getTransferCertificateData(tcNumberOrRow) {
 // creation. Admin-gated like the other TC functions; a teacher calling it
 // directly gets {success:false}. The leaving month is the current month;
 // the history is built by the same helper as the printed certificate.
-function getTcAttendancePreview(stdId, recId, username) {
+function getTcAttendancePreview(token, stdId, recId, username) {
+  const caller = requireToken_(token);
+  recId = effectiveRecId_(caller, recId);
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const gate = requireAdminCaller_(ss, username);
+  const gate = requireAdminCaller_(caller);
   if (!gate.ok) return gate.error;
   const sid = String(stdId || '').trim();
   const rid = String(recId || '').trim();
@@ -1263,8 +1641,9 @@ function getTcAttendancePreview(stdId, recId, username) {
     const rIdx = sh.indexOf('REC_ID');
     const all = stu.getRange(2, 1, stu.getLastRow() - 1, stu.getLastColumn()).getValues();
     for (let i = 0; i < all.length; i++) {
+      // v7.28: blank rid (blank-school caller) matches blank-REC rows only.
       if (sIdx !== -1 && String(all[i][sIdx] || '').trim() === sid &&
-          (rIdx === -1 || !rid || String(all[i][rIdx] || '').trim() === rid)) {
+          (rIdx === -1 || String(all[i][rIdx] || '').trim() === rid)) {
         student = {};
         sh.forEach(function (h, j) {
           const v = all[i][j];
@@ -1294,7 +1673,47 @@ function getTcAttendancePreview(stdId, recId, username) {
 }
 
 // Get data from a specific sheet
-function getSheetData(sheetName, recId) {
+// v7.27: token-first wrapper — the caller is the token caller and a
+// requested REC_ID must be blank or the caller's own school.
+function getSheetData(token, sheetName, recId) {
+  const caller = requireToken_(token);
+  return getSheetDataInternal_(sheetName, effectiveRecId_(caller, recId));
+}
+
+// v7.27: one user's password, for the User Edit form only. Caller (from
+// token) must be admin/superadmin and the target user must be at the
+// caller's school. Returns { success, password }. The Users table itself
+// no longer carries Password (see getSheetDataInternal_ above).
+function getUserPasswordForEdit(token, targetUsername) {
+  const caller = requireToken_(token);
+  if (ADMIN_USER_TYPES.indexOf(caller.userType) === -1) throw new Error(ADMIN_ONLY_MSG);
+  const target = String(targetUsername || '').trim();
+  if (!target) throw new Error('Username is required.');
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const usersSheet = ss.getSheetByName('Users');
+  if (!usersSheet) throw new Error('Users sheet not found');
+  const data = usersSheet.getDataRange().getValues();
+  if (data.length < 2) throw new Error('User not found.');
+  const headers = data[0] || [];
+  const recCol = headers.indexOf('REC_ID');
+  const pwdCol = headers.indexOf('Password');
+  if (pwdCol === -1) throw new Error('User not found.');
+  // v7.28: serve only the same-username row at the caller's own school
+  // (blank-school caller: blank-REC row only). A same-username row at
+  // another school is refused, never served and never blocks the own one.
+  let foundOtherSchool = false;
+  for (let i = 1; i < data.length; i++) {
+    if (String(data[i][0] || '').trim() === target) {
+      const targetRec = recCol !== -1 ? String(data[i][recCol] || '').trim() : '';
+      if (targetRec !== String(caller.recId || '').trim()) { foundOtherSchool = true; continue; }
+      return { success: true, password: String(data[i][pwdCol] || '') };
+    }
+  }
+  if (foundOtherSchool) throw new Error('This user belongs to another school.');
+  throw new Error('User not found.');
+}
+
+function getSheetDataInternal_(sheetName, recId) {
   try {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     const sheet = resolveSheet_(ss, sheetName);
@@ -1309,28 +1728,35 @@ if (isPrevPermSheet_(sheetName)) ensurePrevPermColumns_(sheet);
     if (isRecNamesSheet_(sheetName)) ensureRecNamesActiveColumn_(sheet);
     // v7.10: Error rows have a blank TC_Number, so the generic first-column
     // check below would drop them — read through the dedicated function.
-    if (isTransferCertificatesSheet_(sheetName)) return getTransferCertificates(recId);
+    if (isTransferCertificatesSheet_(sheetName)) return getTransferCertificatesInternal_(recId);
     
     const data = sheet.getDataRange().getValues();
     const headers = data[0];
     const result = [];
+    // v7.27: the Users Password column is never sent to the browser —
+    // not in the header row and not in any data row (companion fix).
+    const pwdColStrip_ = String(sheetName || '').trim().toLowerCase() === 'users' ? headers.indexOf('Password') : -1;
     
     // Find REC_ID column index
     const recIdCol = headers.indexOf('REC_ID');
     
     for (let i = 1; i < data.length; i++) {
       if (data[i][0]) {
-        // If REC_ID column exists and we have a REC_ID filter
-        if (recIdCol !== -1 && recId) {
-          const rowRecId = data[i][recIdCol] ? data[i][recIdCol].toString() : '';
+        // If REC_ID column exists, filter to exactly that school.
+        // v7.28: a blank filter means blank-REC rows only, never all
+        // schools (blank-school caller fails closed).
+        if (recIdCol !== -1) {
+          const rowRecId = data[i][recIdCol] ? data[i][recIdCol].toString().trim() : '';
+          const wantRecId = String(recId || '').trim();
           // ONLY show exact matches - hide blank and different schools
-          if (rowRecId !== recId) {
+          if (rowRecId !== wantRecId) {
             continue; // Skip this row - different school or blank
           }
         }
         
         const row = {};
         for (let j = 0; j < headers.length; j++) {
+          if (j === pwdColStrip_) continue;
           const v = data[i][j];
 if (v instanceof Date) {
   row[headers[j]] = Utilities.formatDate(v, Session.getScriptTimeZone(), 'yyyy-MM-dd');
@@ -1457,7 +1883,13 @@ function ensureClassMappingSheet_() {
 }
 
 
-function getClassSectionData(recId) {
+// v7.27: token-first wrapper.
+function getClassSectionData(token, recId) {
+  const caller = requireToken_(token);
+  return getClassSectionDataInternal_(effectiveRecId_(caller, recId));
+}
+
+function getClassSectionDataInternal_(recId) {
   try {
     ensureClassMappingSheet_();
     const ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -1474,9 +1906,10 @@ function getClassSectionData(recId) {
     for (let i = 1; i < data.length; i++) {
       const sec = String(data[i][secCol] || '').trim();
       if (!sec) continue;
-      if (recId && recCol !== -1) {
+      // v7.28: blank recId = blank-REC rows only, never all schools.
+      if (recCol !== -1) {
         const rowRec = String(data[i][recCol] || '').trim();
-        if (rowRec !== recId) continue;
+        if (rowRec !== String(recId || '').trim()) continue;
       }
       result.push({ Class_Section: sec, _rowNumber: i + 1 });
     }
@@ -1487,7 +1920,7 @@ function getClassSectionData(recId) {
   }
 }
 
-function getClassMappingData(recId) {
+function getClassMappingDataInternal_(recId) {
   try {
     ensureClassMappingSheet_();
     const ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -1505,9 +1938,10 @@ function getClassMappingData(recId) {
     for (let i = 1; i < data.length; i++) {
       const cls = String(data[i][clsCol] || '').trim();
       if (!cls) continue;
-      if (recId && recCol !== -1) {
+      // v7.28: blank recId = blank-REC rows only, never all schools.
+      if (recCol !== -1) {
         const rowRec = String(data[i][recCol] || '').trim();
-        if (rowRec !== recId) continue;
+        if (rowRec !== String(recId || '').trim()) continue;
       }
       result.push({
         Class: cls,
@@ -1521,6 +1955,12 @@ function getClassMappingData(recId) {
     Logger.log('Failed to fetch class mapping data: ' + e.message);
     throw new Error('Failed to fetch class mapping data: ' + e.message);
   }
+}
+
+// v7.27: token-first wrapper.
+function getClassMappingData(token, recId) {
+  const caller = requireToken_(token);
+  return getClassMappingDataInternal_(effectiveRecId_(caller, recId));
 }
 
 // ============ v7.9 VALIDATION HELPERS ============
@@ -1542,7 +1982,8 @@ function getMappingRowsForRec_(ss, recId) {
     const out = [];
     for (let i = 1; i < data.length; i++) {
       const rowRec = recI !== -1 ? String(data[i][recI] || '').trim() : '';
-      if (recId && rowRec !== recId) continue;
+      // v7.28: blank scope matches blank-REC rows only, never all schools.
+      if (rowRec !== String(recId || '').trim()) continue;
       const cls = String(data[i][clsI] || '').trim();
       if (!cls) continue;
       out.push({ Class: cls, Sections: String(data[i][secI] || '').trim() });
@@ -1568,7 +2009,8 @@ function getClassSectionsForRec_(ss, recId) {
       const combo = String(data[i][0] || '').trim();
       if (!combo) continue;
       const rowRec = rIdx !== -1 ? String(data[i][rIdx] || '').trim() : '';
-      if (scopeRec && rowRec && rowRec !== scopeRec) continue;
+      // v7.28: blank scope no longer sees every school (blank row = legacy).
+      if (rowRec && rowRec !== scopeRec) continue;
       out.push(combo);
     }
     return out;
@@ -1593,7 +2035,8 @@ function getAssignedClassesForTeacher_(ss, username, recId) {
     for (let i = 1; i < data.length; i++) {
       if (String(data[i][0] || '').trim() !== want) continue;
       const rowRec = rIdx !== -1 ? String(data[i][rIdx] || '').trim() : '';
-      if (scopeRec && rowRec && rowRec !== scopeRec) continue;
+      // v7.28: blank scope no longer sees every school (blank row = legacy).
+      if (rowRec && rowRec !== scopeRec) continue;
       String(data[i][1] || '').split(',').forEach(function (s) {
         const v = s.trim();
         if (v && out.indexOf(v) === -1) out.push(v);
@@ -1641,7 +2084,8 @@ function classSectionDuplicateExists_(sheet, headers, combo, recId, excludeRow) 
     if (excludeRow && (i + 1) === excludeRow) continue;
     if (String(all[i][csIdx] || '').trim().toUpperCase() !== want) continue;
     const exRec = rIdx !== -1 ? String(all[i][rIdx] || '').trim() : '';
-    if (scopeRec && exRec && exRec !== scopeRec) continue;
+    // v7.28: blank scope counts blank-REC rows only (blank row = legacy).
+    if (exRec && exRec !== scopeRec) continue;
     return true;
   }
   return false;
@@ -1661,7 +2105,8 @@ function teacherAssignmentDuplicateExists_(sheet, username, recId, excludeRow) {
     if (excludeRow && (i + 1) === excludeRow) continue;
     if (String(data[i][0] || '').trim() !== want) continue;
     const exRec = rIdx !== -1 ? String(data[i][rIdx] || '').trim() : '';
-    if (scopeRec && exRec && exRec !== scopeRec) continue;
+    // v7.28: blank scope counts blank-REC rows only (blank row = legacy).
+    if (exRec && exRec !== scopeRec) continue;
     return true;
   }
   return false;
@@ -1720,12 +2165,13 @@ function validatePrevPermEdit_(ss, sheet, headers, rowData, rowIndex, caller) {
         const tI = uh.indexOf('UserType');
         const rI = uh.indexOf('REC_ID');
         const callerRec = caller && caller.recId ? String(caller.recId).trim() : '';
-        const isSuper = !!(caller && caller.userType === 'superadmin');
         for (let i = 1; i < ud.length; i++) {
           if (String(ud[i][0] || '').trim() !== effU) continue;
           const ut = tI !== -1 ? String(ud[i][tI] || '').trim() : '';
           const ur = rI !== -1 ? String(ud[i][rI] || '').trim() : '';
-          if (ut === 'teacher' && (isSuper || !callerRec || !ur || ur === callerRec)) { teacherOk = true; break; }
+          // v7.28: own school only — superadmin included, blank-school
+          // caller fails closed (a blank-REC teacher row is legacy).
+          if (ut === 'teacher' && (!ur || ur === callerRec)) { teacherOk = true; break; }
         }
       }
     } catch (e) { teacherReadable = false; }
@@ -1771,11 +2217,12 @@ function validateTeacherAssignmentEdit_(ss, sheet, headers, rowData, rowIndex, c
         const uh = ud[0] || [];
         const rI = uh.indexOf('REC_ID');
         const callerRec = caller && caller.recId ? String(caller.recId).trim() : '';
-        const isSuper = !!(caller && caller.userType === 'superadmin');
         for (let i = 1; i < ud.length; i++) {
           if (String(ud[i][0] || '').trim() !== effU) continue;
           const ur = rI !== -1 ? String(ud[i][rI] || '').trim() : '';
-          if (isSuper || !callerRec || !ur || ur === callerRec) { userOk = true; break; }
+          // v7.28: own school only — superadmin included, blank-school
+          // caller fails closed (a blank-REC user row is legacy).
+          if (!ur || ur === callerRec) { userOk = true; break; }
         }
       }
     } catch (e) { userReadable = false; }
@@ -1832,7 +2279,8 @@ function ensurePrevPermColumns_(sheet) {
   return sheet.getRange(1, 1, 1, lastCol).getValues()[0].map(h => String(h).trim());
 }
 
-function setupPrevPermColumns() {
+function setupPrevPermColumns(token) {
+  const caller = requireToken_(token);
   const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(PREV_PERM_SHEET);
   if (!sheet) throw new Error(PREV_PERM_SHEET + ' sheet not found');
   ensurePrevPermColumns_(sheet);
@@ -1909,16 +2357,15 @@ function prevPermDuplicateExists_(sheet, headers, rowData, excludeRow) {
 // among that teacher's Teacher_Assignments at the caller's school and no
 // LIVE permission already covers it; every skip is reported back in its
 // own bucket so the portal can show the admin exactly what happened.
-function grantOutagePermissions(payload, currentUsername) {
+function grantOutagePermissions(token, payload, currentUsername) {
+  const caller = requireToken_(token);
   try {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     if (!ss) throw new Error('No active spreadsheet found');
 
     // Gate: admin/superadmin only -- the same gate as every other write.
-    const gate = requireAdminCaller_(ss, currentUsername);
+    const gate = requireAdminCaller_(caller);
     if (!gate.ok) return gate.error;
-    const caller = gate.caller;
-
     // The caller's school comes from their own Users row. A caller with no
     // school cannot grant for anyone (standing rule, same as addStudent).
     const callerRec = String(caller.recId || '').trim();
@@ -1933,9 +2380,11 @@ function grantOutagePermissions(payload, currentUsername) {
       const uData0 = usersSheet0 ? usersSheet0.getDataRange().getValues() : [];
       const uHead0 = uData0[0] || [];
       const tabsCol = uHead0.indexOf('allowedTabs');
+      const recCol0 = uHead0.indexOf('REC_ID'); // v7.28: own-school row only
       let designated = false;
       for (let i = 1; i < uData0.length; i++) {
-        if (String(uData0[i][0] || '').trim() === caller.username) {
+        if (String(uData0[i][0] || '').trim() === caller.username &&
+            recCol0 !== -1 && String(uData0[i][recCol0] || '').trim() === callerRec) {
           const rawTabs = tabsCol !== -1 ? uData0[i][tabsCol] : '';
           const tabList = Array.isArray(rawTabs)
             ? rawTabs.map(function (x) { return String(x || '').trim(); })
@@ -2149,7 +2598,7 @@ const PORTAL_STRUCTURE_SCHEMA_ = [
   { sheet: 'Class_Mapping', fixed: false, columns: ['Class', 'Sections', 'REC_ID'] },
   { sheet: 'Student_Data', fixed: false, columns: ['Std_ID', 'Barcode_ID', 'Student_Name', 'Student_Class', 'Student_Section', 'Status', 'Gender', 'Date_of_Joining', 'Inactive_Date', 'Creation_Date', 'Created_By', 'Last_Modified_Date', 'Last_Modified_By', 'REC_ID', 'QR_Printed', 'Unique_ID', 'Global_ID', 'Date_of_Birth', 'Father_Name', 'Address', 'Phone', 'Inactive_Type', 'Inactive_Reason', 'Previous_Std_ID', 'Previous_REC_ID', 'Secondary_Phone', 'Primary_Contact_Relation', 'Secondary_Contact_Relation'] },
   { sheet: 'Student_Attendance', fixed: false, columns: ['Attendance_ID', 'Date', 'Std_ID', 'Barcode_ID', 'Student_Name', 'Student_Class', 'Student_Section', 'Class_Section', 'Status', 'Attendance_Type', 'Hours', 'Category', 'Event_Name', 'Teacher_ID', 'Timestamp', 'REC_ID', 'Term_ID', 'Term_Name'] },
-  { sheet: 'Previous_Date_Permissions', fixed: true, columns: ['Username', 'Allowed_Date', 'Day', 'Password', 'Attendance_Type', 'Class_Section', 'Granted_At', 'Expires_At', 'REC_ID'] },
+  { sheet: 'Previous_Date_Permissions', fixed: true, columns: ['Username', 'Allowed_Date', 'Password', 'REC_ID', 'Attendance_Type', 'Granted_At', 'Expires_At', 'Class_Section'] }, // v7.28: real sheet layout (no Day column)
   { sheet: 'Daily_Hours_Setup', fixed: true, columns: ['Date', 'Class_Section', 'Category', 'Hours', 'Teacher_ID', 'Timestamp', 'Attendance_Type', 'REC_ID'] },
   { sheet: 'Hours_Setup', fixed: false, columns: ['Hours', 'Attendance_Type', 'Max_Custom', 'REC_ID', 'Is_Active'] },
   { sheet: 'Hour_Categories', fixed: false, columns: ['Category_ID', 'Category_Name', 'Is_Active', 'Attendance_Type', 'REC_ID', 'Applicable_Classes'] },
@@ -2162,7 +2611,8 @@ const PORTAL_STRUCTURE_SCHEMA_ = [
   { sheet: 'Transfer_Certificates', fixed: false, columns: ['TC_Number', 'Type', 'Global_ID', 'Std_ID', 'Student_Name', 'REC_ID', 'REC_Name', 'LB', 'Term_ID', 'Class', 'Section', 'Date_of_Birth', 'Father_Name', 'Address', 'Phone', 'Last_Class_Passed', 'Class_Studying', 'Leaving_Reason', 'Destination_Type', 'Destination', 'Expected_Joining_Date', 'Issue_Date', 'Error_Reason', 'Duplicate_Of_Std_ID', 'Justification', 'Documents_Issued', 'Remarks', 'Issued_By', 'Created_At', 'New_Address', 'Involvement', 'Country', 'City', 'Destination_REC_Name', 'Primary_Contact_Relation', 'Secondary_Contact_No', 'Secondary_Contact_Relation'] },
   { sheet: 'Leaving_Reasons', fixed: false, columns: ['Reason', 'Category', 'Requires_Destination', 'Requires_Justification', 'Is_Active'] },
   { sheet: 'Countries', fixed: false, columns: ['Country', 'Is_Active'] },
-  { sheet: 'RECNames', fixed: true, columns: ['S.#', 'LB Code', 'LB', 'REC Code', 'REC Name', 'LB_REC', 'Is_Active'] }
+  { sheet: 'RECNames', fixed: true, columns: ['S.#', 'LB Code', 'LB', 'REC Code', 'REC Name', 'LB_REC', 'Is_Active'] },
+  { sheet: 'Sessions', fixed: true, columns: ['Token_Hash', 'Username', 'UserType', 'REC_ID', 'Issued_At', 'Expires_At'] }
 ];
 
 function structureNorm_(h) {
@@ -2294,13 +2744,12 @@ function maybeAutoStructureCheck_(appLabel, schema) {
 // portal's schema covers every sheet both apps use, because it is the
 // same spreadsheet -- and returns the per-sheet report plus the
 // Structure_Log history (latest 100 entries, newest first).
-function runStructureCheck(currentUsername) {
+function runStructureCheck(token, currentUsername) {
+  const caller = requireToken_(token);
   try {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
-    const gate = requireAdminCaller_(ss, currentUsername);
+    const gate = requireAdminCaller_(caller);
     if (!gate.ok) return gate.error;
-    const caller = gate.caller;
-
     if (!String(caller.recId || '').trim()) {
       return { success: false, message: 'Your user account has no school (REC_ID) assigned, so the structure check cannot run.' };
     }
@@ -2310,9 +2759,11 @@ function runStructureCheck(currentUsername) {
       const uData0 = usersSheet0 ? usersSheet0.getDataRange().getValues() : [];
       const uHead0 = uData0[0] || [];
       const tabsCol = uHead0.indexOf('allowedTabs');
+      const recCol0 = uHead0.indexOf('REC_ID'); // v7.28: own-school row only
       let designated = false;
       for (let i = 1; i < uData0.length; i++) {
-        if (String(uData0[i][0] || '').trim() === caller.username) {
+        if (String(uData0[i][0] || '').trim() === caller.username &&
+            recCol0 !== -1 && String(uData0[i][recCol0] || '').trim() === String(caller.recId || '').trim()) {
           const rawTabs = tabsCol !== -1 ? uData0[i][tabsCol] : '';
           const tabList = Array.isArray(rawTabs)
             ? rawTabs.map(function (x) { return String(x || '').trim(); })
@@ -2500,14 +2951,14 @@ function tokensOverlap_(aTokens, bTokens) {
 // Class_Terms rows for one REC (REC-filtered by getSheetData). [] if the sheet is missing.
 function getClassTermsForRec_(recId) {
   try {
-    return getSheetData(CLASS_TERMS_SHEET, recId || '');
+    return getSheetDataInternal_(CLASS_TERMS_SHEET, recId || '');
   } catch (e) {
     return [];
   }
 }
 
 // All Terms, active first. [] if the Terms sheet is missing.
-function getActiveTerms() {
+function getActiveTermsInternal_() {
   try {
     const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(TERMS_SHEET);
     if (!sheet) return [];
@@ -2536,10 +2987,18 @@ function getActiveTerms() {
   }
 }
 
+// v7.27: token-first wrapper.
+function getActiveTerms(token) {
+  const caller = requireToken_(token);
+  return getActiveTermsInternal_();
+}
+
 // First matching ACTIVE Class_Terms row for this REC + class-section (+ optional termId).
 // First match in sheet order wins. Returns { start, end, termId, classSection }
 // with 'yyyy-MM-dd' dates, or null when nothing matches.
-function getTermDateRangeForClassSection(recId, classSection, termId) {
+function getTermDateRangeForClassSection(token, recId, classSection, termId) {
+  const caller = requireToken_(token);
+  recId = effectiveRecId_(caller, recId);
   const rows = getClassTermsForRec_(recId);
   const wantTerm = String(termId || '').trim().toLowerCase();
   for (let i = 0; i < rows.length; i++) {
@@ -2561,13 +3020,16 @@ function getTermDateRangeForClassSection(recId, classSection, termId) {
 }
 
 // Short alias for the report lookup.
-function getTermDateRange(recId, classSection, termId) {
-  return getTermDateRangeForClassSection(recId, classSection, termId);
+function getTermDateRange(token, recId, classSection, termId) {
+  const caller = requireToken_(token);
+  return getTermDateRangeForClassSection(token, recId, classSection, termId);
 }
 
 // All ACTIVE term ranges covering one class-section (one entry per term,
 // first matching row wins per term). Used to list the terms a class belongs to.
-function getTermsForClassSection(recId, classSection) {
+function getTermsForClassSection(token, recId, classSection) {
+  const caller = requireToken_(token);
+  recId = effectiveRecId_(caller, recId);
   const rows = getClassTermsForRec_(recId);
   const seen = {};
   const out = [];
@@ -2635,12 +3097,11 @@ function validateClassTermsRow_(sheet, headers, rowData, recId, excludeRow, call
   if (!start || !end) return 'Start Date and End Date are required and must be valid dates.';
   if (start.getTime() > end.getTime()) return 'Start Date must be on or before End Date.';
   const rec = String(recId || rowData.REC_ID || '').trim();
-  // v7.9 (fix 10): the row's own REC_ID must be the caller's school
-  // (superadmin skipped; fail-open when the caller's school is unknown).
+  // v7.9 (fix 10): the row's own REC_ID must be the caller's school.
+  // v7.28: superadmin included; blank-school caller fails closed.
   const ctCallerRec = caller && caller.recId ? String(caller.recId).trim() : '';
-  const ctIsSuper = !!(caller && caller.userType === 'superadmin');
   const ctRowRec = String(rowData.REC_ID || '').trim();
-  if (!ctIsSuper && ctCallerRec && ctRowRec && ctRowRec !== ctCallerRec) {
+  if (ctRowRec && ctRowRec !== ctCallerRec) {
     return 'This record belongs to another school. You can only manage Class_Terms for your own school.';
   }
   const csIdx = headers.indexOf('Class_Section');
@@ -2872,7 +3333,8 @@ function validateHoursConfigRow_(sheetName, sheet, headers, rowData, excludeRow,
   return null;
 }
 
-function addSheetRow(sheetName, rowData, currentUsername) {
+function addSheetRow(token, sheetName, rowData, currentUsername) {
+  const caller = requireToken_(token);
   try {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     let sheet = resolveSheet_(ss, sheetName);
@@ -2883,15 +3345,15 @@ function addSheetRow(sheetName, rowData, currentUsername) {
     if (!sheet) throw new Error(sheetName + ' sheet not found');
     
     // v7.8 (Fix 1): only an admin/superadmin Users row may write.
-    const addGate = requireAdminCaller_(ss, currentUsername);
+    const addGate = requireAdminCaller_(caller);
     if (!addGate.ok) return addGate.error;
-    const addCaller = addGate.caller;
+    const addCaller = caller;
 
     // Handle special cases first
     if (String(sheetName || '').trim().toLowerCase() === 'student_data') {
       // Pass REC_ID from rowData if available
       const recId = rowData.REC_ID || '';
-      return addStudent(rowData, currentUsername, recId);
+      return addStudent(token, rowData, recId);
     }
 
     // v7.10: Transfer_Certificates rows are created only by a student
@@ -2905,7 +3367,7 @@ function addSheetRow(sheetName, rowData, currentUsername) {
     // the client sends — and it is scoped by school, so one school's row
     // can no longer block another school's.
     if (String(sheetName || '').trim().toLowerCase() === 'teacher_assignments') {
-      const taScopeRec = addCaller.userType === 'superadmin' ? String(rowData.REC_ID || '').trim() : (addCaller.recId || '');
+      const taScopeRec = addCaller.recId || '';
       if (teacherAssignmentDuplicateExists_(sheet, rowData.Username, taScopeRec, 0)) {
         return {
           success: false,
@@ -2936,18 +3398,8 @@ if (allowed > today) return { success: false, message: 'Allowed Date cannot be i
 
     if (isPrevPermSheet_(sheetName)) stampPrevPermTimestamps_(rowData);
 
-    // Get REC_ID from the current user
-    let recId = '';
-    if (currentUsername) {
-      const usersSheet = ss.getSheetByName('Users');
-      if (usersSheet) {
-        const userData = usersSheet.getDataRange().getValues();
-        const userRow = userData.find(row => row[0] === currentUsername);
-        if (userRow) {
-          recId = userRow[15] ? userRow[15].toString() : ''; // Column P is index 15
-        }
-      }
-    }
+    // v7.27: the school is the token caller's school.
+    const recId = addCaller.recId || '';
 
     // 🔧 FIX: For Users sheet, set REC_ID in rowData BEFORE building the row
     if (sheetName === 'Users' && recId) {
@@ -2974,7 +3426,7 @@ if (allowed > today) return { success: false, message: 'Allowed Date cannot be i
       }
     }
     // v7.8 (Fix 2): a User_Permissions row needs a real user — of the
-    // caller's school, or of any school when the caller is superadmin.
+    // caller's school (superadmin included — brief decision 5).
     if (sheetName.toLowerCase() === 'user_permissions') {
       const permUser = String(rowData.Username || '').trim();
       const permUsersSheet = ss.getSheetByName('Users');
@@ -2985,7 +3437,9 @@ if (allowed > today) return { success: false, message: 'Allowed Date cannot be i
       for (let pu = 1; pu < permUsersData.length; pu++) {
         if (String(permUsersData[pu][0] || '').trim() === permUser) {
           const permUserRec = permRecCol !== -1 ? String(permUsersData[pu][permRecCol] || '').trim() : '';
-          if (addCaller.userType === 'superadmin' || !recId || !permUserRec || permUserRec === recId) { permUserFound = true; break; }
+          // v7.28: blank-school caller matches a blank-REC user only
+          // (a blank-REC user row is legacy for a school caller).
+          if (!permUserRec || permUserRec === recId) { permUserFound = true; break; }
         }
       }
       if (!permUserFound) return { success: false, message: 'Username "' + permUser + '" does not exist for this school.' };
@@ -2995,9 +3449,15 @@ if (allowed > today) return { success: false, message: 'Allowed Date cannot be i
       }
     }
     // v7.8 (Fix 3): the row's school must be the caller's school
-    // (superadmin skipped; fail-open when the caller's school is unknown).
+    // v7.27: for every admin, superadmin included.
+    // v7.28: a blank-school caller cannot add to a school sheet at all
+    // (same standing rule as addStudent / grantOutagePermissions), so a
+    // mis-provisioned blank-REC account cannot plant a user anywhere.
     // Sheets with no REC_ID column (Terms is global by design) skip the check.
-    if (headers.indexOf('REC_ID') !== -1 && addCaller.userType !== 'superadmin' && recId) {
+    if (headers.indexOf('REC_ID') !== -1) {
+      if (!recId) {
+        return { success: false, message: 'Your user account has no school (REC_ID) assigned, so you cannot add records.' };
+      }
       const incomingRec = String(rowData.REC_ID || '').trim();
       if (incomingRec && incomingRec !== recId) {
         return { success: false, message: 'This record belongs to another school. You can only add records for your own school.' };
@@ -3130,54 +3590,21 @@ if (sheetName.toLowerCase() === 'users' && ['allowedTabs', 'AllowedDays'].includ
 }
 
 
-function updateSheetRow(sheetName, rowIndex, rowData, currentUsername) {
+function updateSheetRow(token, sheetName, rowIndex, rowData, currentUsername) {
+  const caller = requireToken_(token);
   try {
-    // v7.8 (Fix 1, corrected): gate on the username the caller actually
-    // sent, BEFORE the fallbacks below. Gating after the fallbacks let a
-    // direct call with no username pass as the first Users row of the
-    // school named in rowData.REC_ID.
+    // v7.27: the admin gate above already ran on the token caller
+    // (requireToken_ first, then requireAdminCaller_). There is no
+    // client-sent username to fall back to any more.
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     if (!ss) throw new Error('No active spreadsheet found');
-    const updGate = requireAdminCaller_(ss, currentUsername);
+    const updGate = requireAdminCaller_(caller);
     if (!updGate.ok) return updGate.error;
-    const updCaller = updGate.caller;
+    const updCaller = caller;
 
-    // Username for stamping (Last_Modified_By etc.). The gate above has
-    // already proved currentUsername is an admin; the fallbacks below are
-    // kept only as a backstop and no longer decide who may write.
-    let username = currentUsername;
-    
-    if (!username) {
-      username = rowData.Username || rowData.currentUsername || '';
-    }
-    
-    if (!username) {
-      const sessionUser = Session.getActiveUser().getEmail();
-      if (sessionUser) {
-        username = sessionUser.split('@')[0];
-      }
-    }
-    
-    if (!username) {
-      const ss = SpreadsheetApp.getActiveSpreadsheet();
-      const usersSheet = ss.getSheetByName('Users');
-      if (usersSheet) {
-        const userData = usersSheet.getDataRange().getValues();
-        for (let i = 1; i < userData.length; i++) {
-          if (userData[i][15] && userData[i][15].toString() === rowData.REC_ID) {
-            username = userData[i][0];
-            break;
-          }
-        }
-      }
-    }
-    
-    if (!username) {
-      return { 
-        success: false, 
-        message: 'Unable to identify user. Please re-login.' 
-      };
-    }
+    // v7.27: the stamp name is the token caller — never a client-sent
+    // name, a Google account, or the first Users row of a school.
+    const username = caller.username;
     
     Logger.log(`updateSheetRow called for sheet: ${sheetName}, rowIndex: ${rowIndex}, username: ${username}`);
     
@@ -3431,25 +3858,12 @@ if (sheetName.toLowerCase() === 'user_permissions') {
 
       // (a) School check — the row must belong to the caller's school.
       // Fail-open when the caller's school cannot be determined.
-      if (username !== 'superadmin') {
-        let userRecId = '';
-        try {
-          const usersSheet = ss.getSheetByName('Users');
-          if (usersSheet) {
-            const usersData = usersSheet.getDataRange().getValues();
-            for (let ui = 1; ui < usersData.length; ui++) {
-              if (String(usersData[ui][0] || '').trim() === username) {
-                userRecId = usersData[ui][15] != null ? String(usersData[ui][15]).trim() : '';
-                break;
-              }
-            }
-          }
-        } catch (e) {
-          userRecId = '';
-        }
-        if (userRecId && rowRecId && userRecId !== rowRecId) {
-          return { success: false, message: 'This student belongs to another school. You can only edit students of your own school.' };
-        }
+      // v7.27: the caller's school is the token's school — for every
+      // admin, superadmin included (brief decision 5; O1 precedent).
+      // Fail-open when the caller's school is blank.
+      // v7.28: blank-school caller fails closed (was fail-open).
+      if (rowRecId && String(updCaller.recId || '').trim() !== rowRecId) {
+        return { success: false, message: 'This student belongs to another school. You can only edit students of your own school.' };
       }
 
       // (b) Stale-row check — the record must still be the one the editor opened.
@@ -3519,7 +3933,9 @@ if (sheetName.toLowerCase() === 'user_permissions') {
       // Fail-open if the mapping sheet cannot be read.
       let mappedClasses = null;
       try {
-        mappedClasses = getClassMappingData(rowRecId || '');
+        // v7.28: a blank-REC student row uses the caller's school mapping
+        // (blank no longer means every school's mapping).
+        mappedClasses = getClassMappingDataInternal_(rowRecId || updCaller.recId || '');
       } catch (e) {
         mappedClasses = null;
       }
@@ -3662,7 +4078,11 @@ if (sheetName.toLowerCase() === 'user_permissions') {
           }
           
           const userData = usersSheet.getDataRange().getValues();
-          const userRow = userData.find(row => row[0] === currentUser);
+          // v7.28: username + token school — another school's same-username
+          // row must not lend its canAmendSIRN flag.
+          const sirnRecCol = userHeaders.indexOf('REC_ID');
+          const userRow = userData.find(row => row[0] === currentUser &&
+            sirnRecCol !== -1 && String(row[sirnRecCol] || '').trim() === String(updCaller.recId || '').trim());
           
           if (!userRow) {
             Logger.log(`User ${currentUser} not found in Users sheet`);
@@ -4022,7 +4442,11 @@ if (String(sheetName || '').trim().toLowerCase() === 'users') {
   const usersSheet = ss.getSheetByName('Users');
   const userHeaders = usersSheet.getRange(1, 1, 1, usersSheet.getLastColumn()).getValues()[0];
   const userData = usersSheet.getDataRange().getValues();
-  const callerRow = userData.find(r => r[0] === username);
+  // v7.28: username + token school — another school's same-username
+  // superadmin row must not lend superadmin-only rights here.
+  const callerRecCol = userHeaders.indexOf('REC_ID');
+  const callerRow = userData.find(r => r[0] === username &&
+    callerRecCol !== -1 && String(r[callerRecCol] || '').trim() === String(updCaller.recId || '').trim());
   if (!callerRow) {
     return { success: false, message: 'User not found. Please re-login.' };
   }
@@ -4082,17 +4506,19 @@ if (String(sheetName || '').trim().toLowerCase() === 'users') {
 }
 }  
 
-    // v7.8 (Fix 3): the row being edited must belong to the caller's school
-    // (superadmin skipped; fail-open when the caller's school is unknown or
-    // the row has no school). The Student_Data branch above has its own
-    // v7.7 school check and returns before this point.
+    // v7.8 (Fix 3): the row being edited must belong to the caller's school.
+    // v7.28: superadmin included; a blank-school caller can edit only a
+    // blank-REC row (a row with no school stays editable, as before).
+    // The Student_Data branch above has its own v7.7 school check and
+    // returns before this point.
     // v7.8 (Fix 4): an absent field keeps the stored value instead of being
     // wiped to ''. An explicitly sent '' still clears the field.
     const existingRowForEdit = sheet.getRange(rowIndex, 1, 1, headers.length).getValues()[0];
-    if (headers.indexOf('REC_ID') !== -1 && updCaller.userType !== 'superadmin' && updCaller.recId) {
+    if (headers.indexOf('REC_ID') !== -1) {
       const storedRec = String(existingRowForEdit[headers.indexOf('REC_ID')] || '').trim();
       const incomingRec = String(rowData.REC_ID || '').trim();
-      if ((storedRec && storedRec !== updCaller.recId) || (incomingRec && incomingRec !== updCaller.recId)) {
+      const updOwnRec = String(updCaller.recId || '').trim(); // v7.28: blank fails closed
+      if ((storedRec && storedRec !== updOwnRec) || (incomingRec && incomingRec !== updOwnRec)) {
         return { success: false, message: 'This record belongs to another school. You can only edit records of your own school.' };
       }
     }
@@ -4123,7 +4549,30 @@ if (String(sheetName || '').trim().toLowerCase() === 'users') {
       }
       return value !== undefined && value !== null ? value : '';
     });
-    
+
+    // v7.27: a Users deactivation (Status -> Inactive) or password
+    // change revokes ALL of that user's login tokens at once (brief
+    // decision 8). Compare the stored row with the row about to be
+    // written; the revoke itself runs after the write succeeds below.
+    let usersRevokeName = '';
+    let usersRevokeRec = ''; // v7.28: revoke that school's tokens only
+    if (String(sheetName || '').trim().toLowerCase() === 'users') {
+      const uNameIdx = headers.indexOf('Username');
+      const uStatusIdx = headers.indexOf('Status');
+      const uPwdIdx = headers.indexOf('Password');
+      const targetName = uNameIdx !== -1 ? String(existingRowForEdit[uNameIdx] || '').trim() : '';
+      const storedStatus = uStatusIdx !== -1 ? String(existingRowForEdit[uStatusIdx] || '').trim() : '';
+      const storedPwd = uPwdIdx !== -1 ? String(existingRowForEdit[uPwdIdx] || '') : '';
+      const newStatus = uStatusIdx !== -1 ? String(newRow[uStatusIdx] || '').trim() : storedStatus;
+      const newPwd = uPwdIdx !== -1 ? String(newRow[uPwdIdx] || '') : storedPwd;
+      if (targetName && ((newStatus.toLowerCase() === 'inactive' && storedStatus.toLowerCase() !== 'inactive') ||
+          (newPwd !== storedPwd))) {
+        usersRevokeName = targetName;
+        const uRecIdx = headers.indexOf('REC_ID');
+        usersRevokeRec = uRecIdx !== -1 ? String(existingRowForEdit[uRecIdx] || '').trim() : '';
+      }
+    }
+
     let attempts = 3;
     while (attempts > 0) {
       try {
@@ -4152,6 +4601,10 @@ if (String(sheetName || '').trim().toLowerCase() === 'users') {
       }
     }
     
+    if (usersRevokeName) {
+      try { revokeAllSessionsForUser_(ss, usersRevokeName, usersRevokeRec); } catch (revErr) { Logger.log('Users revoke failed: ' + revErr.message); }
+    }
+
     return {
       success: true,
       message: 'Record updated successfully',
@@ -4168,7 +4621,8 @@ if (String(sheetName || '').trim().toLowerCase() === 'users') {
 }
 
 // Delete a row from a sheet
-function deleteSheetRow(sheetName, rowNumber, username) {
+function deleteSheetRow(token, sheetName, rowNumber, username) {
+  const caller = requireToken_(token);
   try {
     var ss = SpreadsheetApp.getActiveSpreadsheet();
     var sheet = resolveSheet_(ss, sheetName);
@@ -4197,33 +4651,25 @@ function deleteSheetRow(sheetName, rowNumber, username) {
       }
     }
 
-    // Fetch caller
-    const usersSheet = ss.getSheetByName('Users');
-    let userRow = null, userHeaders = null;
-    if (usersSheet && username) {
-      userHeaders = usersSheet.getRange(1, 1, 1, usersSheet.getLastColumn()).getValues()[0];
-      const userData = usersSheet.getDataRange().getValues();
-      userRow = userData.find(r => r[0] === username);
-    }
+    // v7.27: the caller is the token caller; the flags below come from
+    // that caller's own Users row (never from a client-sent username).
+    const userRow = getCallerUserRow_(ss, caller.username, caller.recId); // v7.28: token school
     if (!userRow) {
       return { success: false, message: 'User not found. Please re-login.' };
     }
 
     // v7.8 (Fix 1): only an admin/superadmin Users row may delete.
-    const delTypeCol = userHeaders.indexOf('UserType');
-    const delCallerType = delTypeCol !== -1 ? String(userRow[delTypeCol] || '').trim() : '';
-    const delRecCol = userHeaders.indexOf('REC_ID');
-    const delCallerRec = delRecCol !== -1 ? String(userRow[delRecCol] || '').trim() : '';
+    const delCallerType = String(userRow.UserType || '').trim();
+    const delCallerRec = String(userRow.REC_ID || '').trim();
     if (delCallerType !== 'admin' && delCallerType !== 'superadmin') {
       return { success: false, message: 'Only an admin can make this change.' };
     }
 
-    const isSuperadmin = userRow[2] === 'superadmin';
+    const isSuperadmin = delCallerType === 'superadmin';
 
     // Student delete — student_delete flag OR superadmin
     if (String(sheetName || '').trim().toLowerCase() === 'student_data') {
-      const col = userHeaders.indexOf('student_delete');
-      const flag = col !== -1 ? (userRow[col] || 'No') : 'No';
+      const flag = String(userRow.student_delete || 'No');
       if (!isSuperadmin && flag !== 'Yes') {
         return { success: false, message: 'You do not have permission to delete student records' };
       }
@@ -4231,25 +4677,22 @@ function deleteSheetRow(sheetName, rowNumber, username) {
 
     // User delete — canDeleteUsers flag OR superadmin
     if (String(sheetName || '').trim().toLowerCase() === 'users') {
-      const col = userHeaders.indexOf('canDeleteUsers');
-      const flag = col !== -1 ? (userRow[col] || 'No') : 'No';
+      const flag = String(userRow.canDeleteUsers || 'No');
       if (!isSuperadmin && flag !== 'Yes') {
         return { success: false, message: 'You do not have permission to delete user accounts' };
       }
     }
 
-    // v7.8 (Fix 3 + Fix 5): the row must belong to the caller's school
-    // (superadmin skipped; fail-open when the caller's school is unknown
-    // or the row has no school).
-    if (delCallerType !== 'superadmin' && delCallerRec) {
-      const delTargetHeaders = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
-      const delTargetRecCol = delTargetHeaders.indexOf('REC_ID');
-      if (delTargetRecCol !== -1) {
-        const delTargetRow = sheet.getRange(rowNumber, 1, 1, sheet.getLastColumn()).getValues()[0];
-        const delTargetRec = String(delTargetRow[delTargetRecCol] || '').trim();
-        if (delTargetRec && delTargetRec !== delCallerRec) {
-          return { success: false, message: 'This record belongs to another school. You can only delete records of your own school.' };
-        }
+    // v7.8 (Fix 3 + Fix 5): the row must belong to the caller's school.
+    // v7.28: superadmin included; a blank-school caller can delete only
+    // a blank-REC row (a row with no school stays deletable, as before).
+    const delTargetHeaders = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+    const delTargetRecCol = delTargetHeaders.indexOf('REC_ID');
+    if (delTargetRecCol !== -1) {
+      const delTargetRow = sheet.getRange(rowNumber, 1, 1, sheet.getLastColumn()).getValues()[0];
+      const delTargetRec = String(delTargetRow[delTargetRecCol] || '').trim();
+      if (delTargetRec && delTargetRec !== delCallerRec) {
+        return { success: false, message: 'This record belongs to another school. You can only delete records of your own school.' };
       }
     }
 
@@ -4267,8 +4710,20 @@ function deleteSheetRow(sheetName, rowNumber, username) {
       }
     }
 
+    // v7.27: deleting a user account revokes all of that user's tokens.
+    let delTargetUsername = '';
+    let delTargetRecId = ''; // v7.28: revoke that school's tokens only
+    if (String(sheetName || '').trim().toLowerCase() === 'users') {
+      const delUserRow = sheet.getRange(rowNumber, 1, 1, sheet.getLastColumn()).getValues()[0];
+      delTargetUsername = String(delUserRow[0] || '').trim();
+      const delRecIdx = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0].indexOf('REC_ID');
+      delTargetRecId = delRecIdx !== -1 ? String(delUserRow[delRecIdx] || '').trim() : '';
+    }
     sheet.deleteRow(rowNumber);
     SpreadsheetApp.flush();
+    if (delTargetUsername) {
+      try { revokeAllSessionsForUser_(ss, delTargetUsername, delTargetRecId); } catch (revErr) { Logger.log('Delete revoke failed: ' + revErr.message); }
+    }
      return { success: true, message: 'Record deleted successfully' };
   } catch (e) {
     Logger.log('Error in deleteSheetRow: ' + e.message);
@@ -4277,9 +4732,10 @@ function deleteSheetRow(sheetName, rowNumber, username) {
 }
 
 // Get all class sections for teacher assignments
-function getClassSections() {
+function getClassSections(token) {
+  const caller = requireToken_(token);
   try {
-    var data = getClassSectionData();
+    var data = getClassSectionDataInternal_(caller.recId || '');
     return data.map(row => row.Class_Section);
   } catch (e) {
     Logger.log('Failed to fetch class sections: ' + e.message);
@@ -4294,11 +4750,15 @@ function getClassSections() {
 // for a case-insensitive name contains, narrowed by DOB when given.
 // Returns at most 10 rows; [] when nothing matches. A non-admin caller gets
 // { success: false, message } instead of an array.
-function findPreviousStudent(query, currentUsername) {
+function findPreviousStudent(token, query, currentUsername) {
+  const caller = requireToken_(token);
   try {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
-    const gate = requireAdminCaller_(ss, currentUsername);
+    const gate = requireAdminCaller_(caller);
     if (!gate.ok) return gate.error;
+    // v7.28: cross-school lookup is by design for a school admin, but a
+    // blank-REC caller fails closed and sees no previous students.
+    if (!String(caller.recId || '').trim()) return [];
     const q = query || {};
     const qStdId = String(q.Std_ID || '').trim();
     const qName = String(q.Student_Name || '').trim().toLowerCase();
@@ -4363,14 +4823,15 @@ function studentBarcodeInUse_(sheet, barcode) {
 }
 
 // Add a student with barcode generation and audit fields
-function addStudent(studentData, currentUsername, recId) {
+function addStudent(token, studentData, currentUsername, recId) {
+  const caller = requireToken_(token);
   try {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     const sheet = ss.getSheetByName('Student_Data');
     if (!sheet) throw new Error('Student_Data sheet not found');
 
     // v7.8 (Fix 1): only an admin/superadmin Users row may add students.
-    const stuGate = requireAdminCaller_(ss, currentUsername);
+    const stuGate = requireAdminCaller_(caller);
     if (!stuGate.ok) return stuGate.error;
 
     // v7.10: lazily append the new Student_Data columns (Global_ID etc.).
@@ -4388,7 +4849,7 @@ function addStudent(studentData, currentUsername, recId) {
     // recId cannot be resolved — such a caller needs a Users row at the
     // school they work at.
     let finalRecId = String(recId || '').trim();
-    const callerRecId = stuGate.caller ? String(stuGate.caller.recId || '').trim() : '';
+    const callerRecId = String(caller.recId || '').trim();
     if (finalRecId && finalRecId !== callerRecId) {
       return { success: false, message: 'You can only add students to your own school' + (callerRecId ? ' (REC_ID ' + callerRecId + ')' : '') + '.' };
     }
@@ -4455,7 +4916,7 @@ function addStudent(studentData, currentUsername, recId) {
     }
     
     // Get current user and timestamp
-    const currentUser = currentUsername;
+    const currentUser = caller.username;
     const currentDate = new Date();
     const formattedDate = Utilities.formatDate(currentDate, 'GMT+0500', 'dd-MMM-yyyy');
     
@@ -4716,7 +5177,9 @@ function addStudent(studentData, currentUsername, recId) {
 }
 
 // Get student data
-function getStudentData(recId) {
+function getStudentData(token, recId) {
+  const caller = requireToken_(token);
+  recId = effectiveRecId_(caller, recId);
   try {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     const sheet = ss.getSheetByName('Student_Data');
@@ -4730,10 +5193,10 @@ function getStudentData(recId) {
     
     for (let i = 1; i < data.length; i++) {
       if (data[i][0]) {
-        // Filter by REC_ID
-        if (recIdCol !== -1 && recId) {
-          const rowRecId = data[i][recIdCol] ? data[i][recIdCol].toString() : '';
-          if (rowRecId !== recId) {
+        // Filter by REC_ID. v7.28: blank = blank-REC rows only.
+        if (recIdCol !== -1) {
+          const rowRecId = data[i][recIdCol] ? data[i][recIdCol].toString().trim() : '';
+          if (rowRecId !== String(recId || '').trim()) {
             continue; // Skip - different school
           }
         }
@@ -4770,7 +5233,8 @@ function getGenderOptions() {
 }
 
 // Get student attendance based on search criteria
-function getStudentAttendance(formData) {
+function getStudentAttendance(token, formData) {
+  const caller = requireToken_(token);
   try {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     
@@ -4779,7 +5243,11 @@ function getStudentAttendance(formData) {
     if (!usersSheet) throw new Error('Users sheet not found');
     
     const userData = usersSheet.getDataRange().getValues();
-    const userRow = userData.find(row => row[0] === formData.username);
+    // v7.28: username + token school — another school's same-username
+    // row must not lend its canQueryAttendance flag.
+    const attRecCol = (userData[0] || []).indexOf('REC_ID');
+    const userRow = userData.find(row => row[0] === caller.username &&
+      attRecCol !== -1 && String(row[attRecCol] || '').trim() === String(caller.recId || '').trim());
     if (!userRow || userRow[9] !== 'Yes') {
       throw new Error('You do not have permission to query attendance');
     }
@@ -4791,9 +5259,8 @@ function getStudentAttendance(formData) {
     // A row whose REC_ID is blank matches any school (grandfathered old
     // rows). When the caller's school cannot be determined the filter is
     // not applied — the same fail-open rule the file uses elsewhere.
-    const callerHeaders = userData[0] || [];
-    const callerRecCol = callerHeaders.indexOf('REC_ID');
-    const callerRecId = callerRecCol !== -1 && userRow[callerRecCol] != null ? String(userRow[callerRecCol]).trim() : '';
+    // v7.27: the caller's school is the token's school.
+    const callerRecId = caller.recId || '';
     
     const sheet = ss.getSheetByName('Student_Attendance');
     if (!sheet) throw new Error('Student_Attendance sheet not found');
@@ -4862,8 +5329,9 @@ function getStudentAttendance(formData) {
           return false;
         }
         
-        // v7.20 (O3): school filter — blank REC_ID matches any school.
-        if (callerRecId && columnIndices.recId !== -1) {
+        // v7.20 (O3): school filter — blank REC_ID row matches any school.
+        // v7.28: a blank-school caller sees blank-REC rows only.
+        if (columnIndices.recId !== -1) {
           const rowRecId = row[columnIndices.recId] != null ? String(row[columnIndices.recId]).trim() : '';
           if (rowRecId && rowRecId !== callerRecId) return false;
         }
@@ -4887,14 +5355,19 @@ function getStudentAttendance(formData) {
 }
 
 // Download attendance data in CSV or PDF format
-function downloadAttendance(formData) {
+function downloadAttendance(token, formData) {
+  const caller = requireToken_(token);
   try {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     const usersSheet = ss.getSheetByName('Users');
     if (!usersSheet) throw new Error('Users sheet not found');
     
     const userData = usersSheet.getDataRange().getValues();
-    const userRow = userData.find(row => row[0] === formData.username);
+    // v7.28: username + token school — another school's same-username
+    // row must not lend its canDownload flag.
+    const dlUserRecCol = (userData[0] || []).indexOf('REC_ID');
+    const userRow = userData.find(row => row[0] === caller.username &&
+      dlUserRecCol !== -1 && String(row[dlUserRecCol] || '').trim() === String(caller.recId || '').trim());
     if (!userRow || userRow[10] !== 'Yes') {
       throw new Error('You do not have permission to download attendance reports');
     }
@@ -4913,6 +5386,7 @@ function downloadAttendance(formData) {
     const searchType = formData.searchType;
     const statusFilter = formData.statusFilter;
     const dateIndex = headers.indexOf('Date');
+    const dlRecIndex = headers.indexOf('REC_ID'); // v7.28: own-school download only
 
     // Normalize startDate and endDate once
     let startDate, endDate;
@@ -4925,7 +5399,14 @@ function downloadAttendance(formData) {
 
     for (let i = 0; i < data.length; i++) {
       if (!data[i][0]) continue;
-      
+      // v7.28: school filter (mirrors getStudentAttendance O3) — a
+      // blank-REC row is legacy and matches any school; a blank-school
+      // caller downloads blank-REC rows only, never every school.
+      if (dlRecIndex !== -1) {
+        const dlRowRec = data[i][dlRecIndex] != null ? String(data[i][dlRecIndex]).trim() : '';
+        if (dlRowRec && dlRowRec !== String(caller.recId || '').trim()) continue;
+      }
+
       let matches = true;
 
       // Date range filtering first
@@ -4994,7 +5475,8 @@ function downloadAttendance(formData) {
 }
 
 // Generate QR code data URL for a student
-function generateStudentQRCode(stdId, barcodeId, studentName) {
+function generateStudentQRCode(token, stdId, barcodeId, studentName) {
+  const caller = requireToken_(token);
   try {
     // Create QR code data with student information
     const qrData = {
@@ -5019,7 +5501,9 @@ function generateStudentQRCode(stdId, barcodeId, studentName) {
 }
 
 // Get unprinted students for QR code generation
-function getUnprintedStudents(recId) {
+function getUnprintedStudents(token, recId) {
+  const caller = requireToken_(token);
+  recId = effectiveRecId_(caller, recId);
   try {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     const sheet = ss.getSheetByName('Student_Data');
@@ -5048,10 +5532,10 @@ function getUnprintedStudents(recId) {
     for (let i = 1; i < data.length; i++) {
       const qrPrinted = data[i][qrPrintedCol] || '';
       
-      // 🔒 FILTER BY REC_ID
-      if (recIdCol !== -1 && recId) {
-        const rowRecId = data[i][recIdCol] ? data[i][recIdCol].toString() : '';
-        if (rowRecId !== recId) {
+      // 🔒 FILTER BY REC_ID. v7.28: blank = blank-REC rows only.
+      if (recIdCol !== -1) {
+        const rowRecId = data[i][recIdCol] ? data[i][recIdCol].toString().trim() : '';
+        if (rowRecId !== String(recId || '').trim()) {
           continue; // Skip - different school
         }
       }
@@ -5078,14 +5562,15 @@ function getUnprintedStudents(recId) {
 }
 
 // Mark students as printed
-function markStudentsAsPrinted(studentIds, username) {
+function markStudentsAsPrinted(token, studentIds, username) {
+  const caller = requireToken_(token);
   try {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     // v7.9 (fix 13): only an admin/superadmin may mark, and a student is
     // matched by Std_ID + the caller's school (not Std_ID globally).
-    const mpGate = requireAdminCaller_(ss, username);
+    const mpGate = requireAdminCaller_(caller);
     if (!mpGate.ok) return mpGate.error;
-    const mpCaller = mpGate.caller;
+    const mpCaller = caller;
     const sheet = ss.getSheetByName('Student_Data');
     if (!sheet) throw new Error('Student_Data sheet not found');
     
@@ -5107,7 +5592,8 @@ function markStudentsAsPrinted(studentIds, username) {
     studentIds.forEach(stdId => {
       for (let i = 1; i < data.length; i++) {
         const mpRowRec = mpRecCol !== -1 ? String(data[i][mpRecCol] || '').trim() : '';
-        const mpRecOk = mpCaller.userType === 'superadmin' || !mpCaller.recId || (mpRowRec !== '' && mpRowRec === mpCaller.recId);
+        // v7.28: exact school match — blank-school caller marks blank-REC rows only.
+        const mpRecOk = mpRowRec === String(mpCaller.recId || '').trim();
         if (data[i][stdIdCol].toString() === stdId.toString() && mpRecOk) {
           sheet.getRange(i + 1, qrPrintedCol + 1).setValue('Yes');
           markedCount++;
@@ -5170,13 +5656,15 @@ function getNextBarcodeNumber(ss) {
 }
 
 // Generate reserve codes (bulk barcode generation) and SAVE them to Reserve_Codes
-function generateReserveCodes(count, recId, username) {
+function generateReserveCodes(token, count, recId, username) {
+  const caller = requireToken_(token);
+  recId = effectiveRecId_(caller, recId);
   try {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     // v7.8 (Fix 1): only an admin/superadmin may generate reserve codes.
     // This function returns a code array or throws, so a refused call throws
     // instead of returning {success:false} — the client shows it as a failure.
-    const resGate = requireAdminCaller_(ss, username);
+    const resGate = requireAdminCaller_(caller);
     if (!resGate.ok) throw new Error(resGate.error.message);
     // v7.9 (fix 13): count is capped at 1–100, and the codes must be for the
     // caller's school (superadmin skipped; fail-open when the caller's
@@ -5186,7 +5674,11 @@ function generateReserveCodes(count, recId, username) {
       throw new Error('Count must be between 1 and 100.');
     }
     const resRec = String(recId || '').trim();
-    if (resGate.caller.userType !== 'superadmin' && resGate.caller.recId && resRec && resRec !== resGate.caller.recId) {
+    // v7.28: a blank-school caller cannot generate codes for any school.
+    if (!resRec) {
+      throw new Error('Your user account has no school (REC_ID) assigned, so you cannot generate codes.');
+    }
+    if (resRec !== String(caller.recId || '').trim()) {
       throw new Error('This record belongs to another school. You can only generate codes for your own school.');
     }
     count = resCount;
@@ -5201,7 +5693,7 @@ function generateReserveCodes(count, recId, username) {
     for (let i = 0; i < count; i++) {
       const barcode = 'BC' + (nextNumber + i);
       reserveCodes.push(barcode);
-      rowsToAppend.push([barcode, recId || '', 'Unused', username || '', formattedDate, '', '', 'No']);
+      rowsToAppend.push([barcode, recId || '', 'Unused', caller.username || '', formattedDate, '', '', 'No']);
     }
 
     reserveSheet.getRange(reserveSheet.getLastRow() + 1, 1, rowsToAppend.length, 8).setValues(rowsToAppend);
@@ -5216,7 +5708,8 @@ function generateReserveCodes(count, recId, username) {
 }
 
 // Generate PDF with multiple QR codes
-function generateQRCodePDF(selectedStudents) {
+function generateQRCodePDF(token, selectedStudents) {
+  const caller = requireToken_(token);
   try {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     
@@ -5227,7 +5720,7 @@ function generateQRCodePDF(selectedStudents) {
     // Generate QR codes for selected students
     const studentsWithQR = selectedStudents.map(student => ({
       ...student,
-      qrCodeUrl: generateStudentQRCode(student.Std_ID, student.Barcode_ID, student.Student_Name)
+      qrCodeUrl: generateStudentQRCode(token, student.Std_ID, student.Barcode_ID, student.Student_Name)
     }));
     
     // Pass data to template
@@ -5245,7 +5738,8 @@ function generateQRCodePDF(selectedStudents) {
 
 
 // Generate PDF with blank QR cards for reserve barcodes (no student info assigned yet)
-function generateBlankQRCodePDF(selectedCodes) {
+function generateBlankQRCodePDF(token, selectedCodes) {
+  const caller = requireToken_(token);
   try {
     const html = HtmlService.createHtmlOutputFromFile('QRPrintTemplate');
     html.setTitle('Reserve Code QR Cards');
@@ -5273,14 +5767,15 @@ function generateBlankQRCodePDF(selectedCodes) {
 
 // Mark reserve codes as printed. Always sets 'Yes' regardless of current value,
 // so calling this again (reprint) is a safe no-op on the sheet.
-function markReserveCodesAsPrinted(barcodeIds, username) {
+function markReserveCodesAsPrinted(token, barcodeIds, username) {
+  const caller = requireToken_(token);
   try {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     // v7.9 (fix 13): only an admin/superadmin may mark, and a code is
     // matched by Barcode_ID + the caller's school.
-    const mrGate = requireAdminCaller_(ss, username);
+    const mrGate = requireAdminCaller_(caller);
     if (!mrGate.ok) return mrGate.error;
-    const mrCaller = mrGate.caller;
+    const mrCaller = caller;
     const sheet = getOrCreateReserveCodesSheet(ss);
 
     const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
@@ -5294,7 +5789,8 @@ function markReserveCodesAsPrinted(barcodeIds, username) {
     barcodeIds.forEach(code => {
       for (let i = 1; i < data.length; i++) {
         const mrRowRec = mrRecCol !== -1 ? String(data[i][mrRecCol] || '').trim() : '';
-        const mrRecOk = mrCaller.userType === 'superadmin' || !mrCaller.recId || (mrRowRec !== '' && mrRowRec === mrCaller.recId);
+        // v7.28: exact school match — blank-school caller marks blank-REC rows only.
+        const mrRecOk = mrRowRec === String(mrCaller.recId || '').trim();
         if (data[i][barcodeCol] && data[i][barcodeCol].toString() === code.toString() && mrRecOk) {
           sheet.getRange(i + 1, printedCol + 1).setValue('Yes');
           markedCount++;
@@ -5343,7 +5839,8 @@ function getOrCreateCorrectionLogSheet(ss) {
 }
 
 // Correct a single attendance record's Status, with a full audit trail
-function correctAttendanceRecord(attendanceId, newStatus, username, reason, comment) {
+function correctAttendanceRecord(token, attendanceId, newStatus, username, reason, comment) {
+  const caller = requireToken_(token);
   try {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
 
@@ -5353,7 +5850,11 @@ function correctAttendanceRecord(attendanceId, newStatus, username, reason, comm
     const userData = usersSheet.getDataRange().getValues();
     const userHeaders = userData[0];
     const canCorrectCol = userHeaders.indexOf('canCorrectAttendance');
-    const userRow = userData.find(row => row[0] === username);
+    // v7.28: username + token school — another school's same-username
+    // row must not lend its canCorrectAttendance flag or type.
+    const corrUserRecCol = userHeaders.indexOf('REC_ID');
+    const userRow = userData.find(row => row[0] === caller.username &&
+      corrUserRecCol !== -1 && String(row[corrUserRecCol] || '').trim() === String(caller.recId || '').trim());
     if (canCorrectCol === -1 || !userRow || userRow[canCorrectCol] !== 'Yes') {
       return { success: false, message: 'You do not have permission to correct attendance records' };
     }
@@ -5402,7 +5903,8 @@ function correctAttendanceRecord(attendanceId, newStatus, username, reason, comm
     const corrRecCol = headers.indexOf('REC_ID');
     const corrRecIdx = userHeaders.indexOf('REC_ID');
     const corrCallerRec = corrRecIdx !== -1 ? String(userRow[corrRecIdx] || '').trim() : '';
-    if (corrCallerType !== 'superadmin' && corrCallerRec && corrRecCol !== -1) {
+    // v7.28: blank-school caller fails closed (was fail-open).
+    if (corrRecCol !== -1) {
       const corrRowRec = String(rowValues[corrRecCol] || '').trim();
       if (corrRowRec && corrRowRec !== corrCallerRec) {
         return { success: false, message: 'This record belongs to another school. You can only correct records of your own school.' };
@@ -5439,7 +5941,7 @@ function correctAttendanceRecord(attendanceId, newStatus, username, reason, comm
       classSectionCol !== -1 ? rowValues[classSectionCol] : '',
       oldStatus,
       newStatus,
-      username,
+      caller.username,
       recIdCol !== -1 ? rowValues[recIdCol] : '',
       timestamp,
       reason,                                 // 🆕
@@ -5468,7 +5970,8 @@ function correctAttendanceRecord(attendanceId, newStatus, username, reason, comm
  * - Row must be Present.
  * - Logs Old_Hours / New_Hours (plus reason/comment) to Attendance_Correction_Log.
  */
-function correctAttendanceHours(attendanceId, newHours, newCategory, username, reason, comment) {
+function correctAttendanceHours(token, attendanceId, newHours, newCategory, username, reason, comment) {
+  const caller = requireToken_(token);
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(10000)) {
     return { success: false, message: 'System busy. Please try again.' };
@@ -5483,7 +5986,11 @@ function correctAttendanceHours(attendanceId, newHours, newCategory, username, r
     const userData = usersSheet.getDataRange().getValues();
     const userHeaders = userData[0];
     const canCorrectCol = userHeaders.indexOf('canCorrectAttendance');
-    const userRow = userData.find(row => row[0] === username);
+    // v7.28: username + token school — another school's same-username
+    // row must not lend its canCorrectAttendance flag or type.
+    const corrUserRecCol = userHeaders.indexOf('REC_ID');
+    const userRow = userData.find(row => row[0] === caller.username &&
+      corrUserRecCol !== -1 && String(row[corrUserRecCol] || '').trim() === String(caller.recId || '').trim());
     if (canCorrectCol === -1 || !userRow || userRow[canCorrectCol] !== 'Yes') {
       return { success: false, message: 'You do not have permission to correct attendance records' };
     }
@@ -5534,7 +6041,8 @@ function correctAttendanceHours(attendanceId, newHours, newCategory, username, r
     const chRecCol = headers.indexOf('REC_ID');
     const chRecIdx = userHeaders.indexOf('REC_ID');
     const chCallerRec = chRecIdx !== -1 ? String(userRow[chRecIdx] || '').trim() : '';
-    if (corrCallerType !== 'superadmin' && chCallerRec && chRecCol !== -1) {
+    // v7.28: blank-school caller fails closed (was fail-open).
+    if (chRecCol !== -1) {
       const chRowRec = String(rowValues[chRecCol] || '').trim();
       if (chRowRec && chRowRec !== chCallerRec) {
         return { success: false, message: 'This record belongs to another school. You can only correct records of your own school.' };
@@ -5550,7 +6058,7 @@ function correctAttendanceHours(attendanceId, newHours, newCategory, username, r
     }
 
     // 4. Fetch the day's total hours from Daily_Hours_Setup
-    const classHoursCheck = checkDailyHours(rowDate, rowClassSec, 'normal');
+    const classHoursCheck = checkDailyHours(token, rowDate, rowClassSec, 'normal');
     if (!classHoursCheck.exists) {
       return {
         success: false,
@@ -5579,7 +6087,7 @@ function correctAttendanceHours(attendanceId, newHours, newCategory, username, r
 
     // 6. Validate Category Names and Split
     if (catCol !== -1) {
-      const daySetup = checkDailyHours(rowDate, rowClassSec, 'normal');
+      const daySetup = checkDailyHours(token, rowDate, rowClassSec, 'normal');
       const dayItems = daySetup.exists ? parseCategoryBreakdown_(daySetup.category) : null;
       const newItems = parseCategoryBreakdown_(newCategory);
 
@@ -5642,7 +6150,7 @@ function correctAttendanceHours(attendanceId, newHours, newCategory, username, r
       rowClassSec,
       currentStatus,           // Old_Status
       currentStatus,           // New_Status (unchanged)
-      username,
+      caller.username,
       recIdCol !== -1 ? rowValues[recIdCol] : '',
       timestamp,
       reason,
@@ -5678,7 +6186,8 @@ function correctAttendanceHours(attendanceId, newHours, newCategory, username, r
  * type: 'normal' | 'episodic'  (episodic returns Events if present)
  * Returns { exists, hours, category, events }
  */
-function checkDailyHours(date, classSection, type) {
+function checkDailyHours(token, date, classSection, type) {
+  const caller = requireToken_(token);
   try {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     const sheet = ss.getSheetByName('Daily_Hours_Setup');
@@ -5694,6 +6203,7 @@ function checkDailyHours(date, classSection, type) {
     const categoryCol  = headers.indexOf('Category');
     const eventsCol    = headers.indexOf('Events');
     const typeCol      = headers.indexOf('Type');
+    const recCol       = headers.indexOf('REC_ID');
 
     if (dateCol === -1 || classSecCol === -1) {
       return { exists: false, hours: 0, category: '', events: '' };
@@ -5706,6 +6216,11 @@ function checkDailyHours(date, classSection, type) {
     for (let i = 1; i < data.length; i++) {
       const rowDate = data[i][dateCol];
       if (!rowDate) continue;
+      // v7.28: blank-school caller sees blank-REC rows only.
+      if (recCol !== -1) {
+        const rowRec = String(data[i][recCol] || '').trim();
+        if (rowRec && rowRec !== String(caller.recId || '').trim()) continue;
+      }
 
       const rowDateStr = (rowDate instanceof Date)
         ? Utilities.formatDate(rowDate, 'GMT+0500', 'yyyy-MM-dd')
@@ -5777,13 +6292,14 @@ const MASTER_CLASSES = [
  *   - Column D: Sections (comma-separated)
  *   - Column A: one row per Class-Section combo (I-A, I-B, ...)
  */
-function addClassMappingWithSections(className, sectionsStr, recId, username) {
+function addClassMappingWithSections(token, className, sectionsStr, recId, username) {
+  const caller = requireToken_(token);
   try {
     // v7.9 (fix 12): only an admin/superadmin may manage class mappings.
     // The gate runs before ensureClassMappingSheet_() so a refused call
     // has no side effects.
     const cmAddSs = SpreadsheetApp.getActiveSpreadsheet();
-    const cmAddGate = requireAdminCaller_(cmAddSs, username);
+    const cmAddGate = requireAdminCaller_(caller);
     if (!cmAddGate.ok) return cmAddGate.error;
     ensureClassMappingSheet_();
     const ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -5805,10 +6321,10 @@ function addClassMappingWithSections(className, sectionsStr, recId, username) {
       throw new Error('Sections must be single letters (e.g., A,B,C)');
     }
 
-    const finalRecId = String(recId || '').trim();
+    const finalRecId = effectiveRecId_(caller, recId);
     if (!finalRecId) throw new Error('REC_ID is required to add a class mapping');
     // v7.9 (fix 12): the mapping must be for the caller's school.
-    if (cmAddGate.caller.userType !== 'superadmin' && cmAddGate.caller.recId && finalRecId !== cmAddGate.caller.recId) {
+    if (caller.recId && finalRecId !== caller.recId) {
       return { success: false, message: 'This record belongs to another school. You can only manage class mappings of your own school.' };
     }
 
@@ -5856,11 +6372,12 @@ function addClassMappingWithSections(className, sectionsStr, recId, username) {
   }
 }
 
-function updateClassMapping(className, newSectionsStr, recId, oldSectionsStr, username) {
+function updateClassMapping(token, className, newSectionsStr, recId, oldSectionsStr, username) {
+  const caller = requireToken_(token);
   // v7.9 (fix 12): only an admin/superadmin may manage class mappings.
   // The gate runs before the lock so a refused call never holds it.
   const cmUpdSs = SpreadsheetApp.getActiveSpreadsheet();
-  const cmUpdGate = requireAdminCaller_(cmUpdSs, username);
+  const cmUpdGate = requireAdminCaller_(caller);
   if (!cmUpdGate.ok) return cmUpdGate.error;
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(15000)) {
@@ -5875,11 +6392,11 @@ function updateClassMapping(className, newSectionsStr, recId, oldSectionsStr, us
     if (!secSheet) throw new Error('Class_Sections sheet not found');
 
     const cls = String(className || '').trim();
-    const finalRecId = String(recId || '').trim();
+    const finalRecId = effectiveRecId_(caller, recId);
     if (!cls || !finalRecId) throw new Error('className and recId are required');
 
     // v7.9 (fix 12): the mapping must be for the caller's school.
-    if (cmUpdGate.caller.userType !== 'superadmin' && cmUpdGate.caller.recId && finalRecId !== cmUpdGate.caller.recId) {
+    if (caller.recId && finalRecId !== caller.recId) {
       return { success: false, message: 'This record belongs to another school. You can only manage class mappings of your own school.' };
     }
 
@@ -5945,11 +6462,12 @@ function updateClassMapping(className, newSectionsStr, recId, oldSectionsStr, us
 }
 
 
-function deleteClassMappingWithSections(className, recId, username) {
+function deleteClassMappingWithSections(token, className, recId, username) {
+  const caller = requireToken_(token);
   // v7.9 (fix 12): only an admin/superadmin may manage class mappings.
   // The gate runs before the lock so a refused call never holds it.
   const cmDelSs = SpreadsheetApp.getActiveSpreadsheet();
-  const cmDelGate = requireAdminCaller_(cmDelSs, username);
+  const cmDelGate = requireAdminCaller_(caller);
   if (!cmDelGate.ok) return cmDelGate.error;
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(15000)) {
@@ -5962,11 +6480,11 @@ function deleteClassMappingWithSections(className, recId, username) {
     if (!mapSheet) throw new Error('Class_Mapping sheet not found');
 
     const cls = String(className || '').trim();
-    const finalRecId = String(recId || '').trim();
+    const finalRecId = effectiveRecId_(caller, recId);
     if (!cls || !finalRecId) throw new Error('className and recId are required');
 
     // v7.9 (fix 12): the mapping must be for the caller's school.
-    if (cmDelGate.caller.userType !== 'superadmin' && cmDelGate.caller.recId && finalRecId !== cmDelGate.caller.recId) {
+    if (caller.recId && finalRecId !== caller.recId) {
       return { success: false, message: 'This record belongs to another school. You can only manage class mappings of your own school.' };
     }
 
@@ -6012,7 +6530,7 @@ function deleteClassMappingWithSections(className, recId, username) {
 
 function safeDailyHoursSheetData_(sheetName, recId) {
   try {
-    return getSheetData(sheetName, recId || '');
+    return getSheetDataInternal_(sheetName, recId || '');
   } catch (e) {
     return [];
   }
@@ -6028,10 +6546,11 @@ function safeDailyHoursSheetData_(sheetName, recId) {
 // termStart/termEnd = overall span of the term (earliest Start_Date to latest
 // End_Date among ACTIVE Class_Terms rows for this term + REC); '' when the
 // term has no Class_Terms rows at all (then every setup class is skipped).
-function generateDailyHoursReport(termId, recId, classFilter, sectionFilter, periodType, periodValue) {
+function generateDailyHoursReport(token, termId, recId, classFilter, sectionFilter, periodType, periodValue) {
+  const caller = requireToken_(token);
   const term = String(termId || '').trim();
   if (!term) throw new Error('Please select a Term.');
-  const rec = String(recId || '').trim();
+  const rec = effectiveRecId_(caller, recId);
 
   const setupRows = safeDailyHoursSheetData_('Daily_Hours_Setup', rec);
   const eventRows = safeDailyHoursSheetData_('Episodic_Events', rec);
@@ -6103,7 +6622,7 @@ function generateDailyHoursReport(termId, recId, classFilter, sectionFilter, per
   const rangeCache = {};
   const rangeFor = function (cs) {
     const key = String(cs || '').trim().toLowerCase();
-    if (!(key in rangeCache)) rangeCache[key] = getTermDateRangeForClassSection(rec, cs, term);
+    if (!(key in rangeCache)) rangeCache[key] = getTermDateRangeForClassSection(token, rec, cs, term);
     return rangeCache[key];
   };
 

@@ -252,7 +252,7 @@
   function getClassTarget(classStr) {
     if (!classStr) return "7";
     var trimmed = classStr.trim().toUpperCase();
-    if (trimmed === "HRE") return "12";
+    if (trimmed === "HRE" || trimmed === "HREII") return "12";
     if (trimmed === "KG I") return "KGI";
     if (trimmed === "KG II") return "KGII";
     if (romanMap[trimmed]) return romanMap[trimmed];

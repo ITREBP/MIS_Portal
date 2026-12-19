@@ -980,12 +980,75 @@ function mcCell(row, field) {
       );
     }
 
+    // ============ LOGIN TOKENS (v7.30) ============
+    // The token is the login pass the server issues (see GS v7.27). It
+    // lives in sessionStorage ONLY — a page refresh keeps the session,
+    // closing the tab ends it. It is NEVER in localStorage and NEVER in
+    // a URL. runGAS/tokenArgs attach it as the FIRST argument of every
+    // protected call, but ONLY when a token exists: an old GS returns no
+    // token on login, and then calls go out exactly as today (no token
+    // attached), so this HTML works against the old GS until the GS
+    // lands. Deploy order: HTML first, then GS.
+    const SESSION_TOKEN_KEY = 'mis_session_token';
+    const NO_TOKEN_METHODS = ['authenticateUser', 'getGenderOptions', 'validateSession', 'logout', 'getUserPasswordForEdit'];
+    function getSessionToken() {
+      try { return sessionStorage.getItem(SESSION_TOKEN_KEY) || ''; } catch (e) { return ''; }
+    }
+    function saveSessionToken(t) {
+      try {
+        if (t) sessionStorage.setItem(SESSION_TOKEN_KEY, t);
+        else sessionStorage.removeItem(SESSION_TOKEN_KEY);
+      } catch (e) {}
+    }
+    function clearSessionToken() { saveSessionToken(''); }
+    function tokenArgs(method, args) {
+      const t = getSessionToken();
+      if (!t || NO_TOKEN_METHODS.indexOf(method) !== -1) return args;
+      return [t].concat(args);
+    }
+    function isSessionExpiredError(err) {
+      const m = err && err.message ? String(err.message) : String(err || '');
+      return m.indexOf('Session expired') !== -1;
+    }
+    // v7.31: once a session has expired, protected calls are blocked
+    // client-side until a fresh login succeeds, so nothing goes out
+    // tokenless behind the re-login popup. An old-GS session never sets
+    // this (no token was issued and no 'Session expired' refusal comes
+    // back), so its calls keep going out exactly as before.
+    let sessionExpiredBlock = false;
+    function markSessionExpired() { sessionExpiredBlock = true; clearSessionToken(); }
+    // One user's password for the User Edit form (new GS only). Fails
+    // quietly on an old GS — the form then keeps the row's Password when
+    // it has one, else the REC prefix the admin types after.
+    function fetchUserPasswordForEdit(targetUsername, applyPassword) {
+      const t = getSessionToken();
+      if (!t || !targetUsername) return;
+      runGAS('getUserPasswordForEdit', t, targetUsername)
+        .then(function (r) {
+          const pw = r && r.password ? String(r.password) : (typeof r === 'string' ? r : '');
+          if (pw) applyPassword(pw);
+        })
+        .catch(function () { /* old GS or refused — keep the row's password */ });
+    }
+
     function runGAS(method, ...args) {
+      // v7.31: after expiry, refuse protected calls locally instead of
+      // sending them without a token. Login/public/explicit-token
+      // methods (NO_TOKEN_METHODS) still pass, so re-login can happen.
+      if (sessionExpiredBlock && NO_TOKEN_METHODS.indexOf(method) === -1) {
+        return Promise.reject(new Error('Session expired. Please log in again.'));
+      }
       return new Promise((resolve, reject) => {
         google.script.run
           .withSuccessHandler(resolve)
-          .withFailureHandler(reject)
-          [method](...args);
+          .withFailureHandler(err => {
+            // v7.31: an expired-session refusal blocks later protected
+            // calls immediately, even if this caller swallows the error
+            // (the App effect then opens the re-login popup).
+            if (isSessionExpiredError(err)) markSessionExpired();
+            reject(err);
+          })
+          [method](...tokenArgs(method, args));
       });
     }
 
@@ -996,6 +1059,10 @@ function mcCell(row, field) {
           const result = await runGAS(method, ...args);
           return result;
         } catch (err) {
+          // v7.30: an expired session is final — do not retry it. The
+          // App watches error text for 'Session expired' and opens the
+          // re-login popup with on-screen work preserved.
+          if (isSessionExpiredError(err)) throw err;
           if (attempt === maxRetries) {
             throw err;
           }
@@ -1206,6 +1273,12 @@ function formatCategoryString(items) {
 
     function App() {
       const [isAuthenticated, setIsAuthenticated] = useState(false);
+      // v7.30: login-token session state. sessionExpiredNotice opens the
+      // re-login popup (the dashboard stays mounted behind it, so open
+      // forms and reports are kept); sessionExpiredRef fires the popup
+      // exactly once per expiry.
+      const [sessionExpiredNotice, setSessionExpiredNotice] = useState(false);
+      const sessionExpiredRef = React.useRef(false);
       const [permissionsLoaded, setPermissionsLoaded] = useState(false);
       const [showWelcome, setShowWelcome] = useState(false);
       const [teacherName, setTeacherName] = useState('');
@@ -1298,7 +1371,31 @@ useEffect(() => {
         }
       }, [isAuthenticated]);
 
+    // v7.30: restore a session after a page refresh. The token lives in
+    // sessionStorage only, so a refresh keeps the login but closing the
+    // tab ends it. A missing/invalid token — or an old GS with no
+    // validateSession — simply shows the login screen.
+    useEffect(() => {
+      const t = getSessionToken();
+      if (!t) return;
+      runGAS('validateSession', t)
+        .then(function (result) {
+          if (result && result.success && result.user) {
+            restoreLoginSession(result.user, false);
+          } else {
+            clearSessionToken();
+          }
+        })
+        .catch(function () { clearSessionToken(); });
+    }, []);
 const refreshData = (recIdOverride = null) => {
+  // v7.31: refreshData calls google.script.run directly (not via
+  // runGAS), so it needs the same expired-session block; re-raise the
+  // expiry so App opens the re-login popup if it is not already open.
+  if (sessionExpiredBlock) {
+    if (!sessionExpiredNotice) setError('Session expired. Please log in again.');
+    return;
+  }
   setIsLoading(true);
   // v7.28: a refresh invalidates the lazily-loaded attendance history
   // (generation bump + cleared rows), so the next attendance view
@@ -1340,7 +1437,7 @@ permissions[user.Username] = {
           setError('Failed to load users: ' + err.message);
           resolve(); // Still resolve to continue
         })
-        .getSheetData('Users', currentRecId);
+        .getSheetData(...tokenArgs('getSheetData', ['Users', currentRecId]));
     }),
     
     new Promise((resolve) => {
@@ -1353,7 +1450,7 @@ permissions[user.Username] = {
           setError('Failed to load permissions: ' + err.message);
           resolve();
         })
-        .getSheetData('User_Permissions', currentRecId);
+        .getSheetData(...tokenArgs('getSheetData', ['User_Permissions', currentRecId]));
     }),
     
     new Promise((resolve) => {
@@ -1367,7 +1464,7 @@ permissions[user.Username] = {
           setError('Failed to load class sections: ' + err.message);
           resolve();
         })
-        .getClassSectionData(currentRecId);
+        .getClassSectionData(...tokenArgs('getClassSectionData', [currentRecId]));
     }),
     
     new Promise((resolve) => {
@@ -1400,7 +1497,7 @@ permissions[user.Username] = {
           setError('Failed to load class mappings: ' + err.message);
           resolve();
         })
-        .getClassMappingData(currentRecId);
+        .getClassMappingData(...tokenArgs('getClassMappingData', [currentRecId]));
     }),
     
     new Promise((resolve) => {
@@ -1413,7 +1510,7 @@ permissions[user.Username] = {
           setError('Failed to load date permissions: ' + err.message);
           resolve();
         })
-        .getSheetData('Previous_Date_Permissions', currentRecId);
+        .getSheetData(...tokenArgs('getSheetData', ['Previous_Date_Permissions', currentRecId]));
     }),
     
     new Promise((resolve) => {
@@ -1426,7 +1523,7 @@ permissions[user.Username] = {
           setError('Failed to load assignments: ' + err.message);
           resolve();
         })
-        .getSheetData('Teacher_Assignments', currentRecId);
+        .getSheetData(...tokenArgs('getSheetData', ['Teacher_Assignments', currentRecId]));
     }),
 
     new Promise((resolve) => {
@@ -1440,7 +1537,7 @@ permissions[user.Username] = {
           setData(prev => ({ ...prev, terms: [] }));
           resolve();
         })
-        .getSheetData('Terms', '');
+        .getSheetData(...tokenArgs('getSheetData', ['Terms', '']));
     }),
 
     new Promise((resolve) => {
@@ -1454,7 +1551,7 @@ permissions[user.Username] = {
           setData(prev => ({ ...prev, class_terms: [] }));
           resolve();
         })
-        .getSheetData('Class_Terms', currentRecId);
+        .getSheetData(...tokenArgs('getSheetData', ['Class_Terms', currentRecId]));
     }),
 
     new Promise((resolve) => {
@@ -1468,7 +1565,7 @@ permissions[user.Username] = {
           setData(prev => ({ ...prev, hours_setup: [] }));
           resolve();
         })
-        .getSheetData('Hours_Setup', currentRecId);
+        .getSheetData(...tokenArgs('getSheetData', ['Hours_Setup', currentRecId]));
     }),
 
     new Promise((resolve) => {
@@ -1482,7 +1579,7 @@ permissions[user.Username] = {
           setData(prev => ({ ...prev, hour_categories: [] }));
           resolve();
         })
-        .getSheetData('Hour_Categories', currentRecId);
+        .getSheetData(...tokenArgs('getSheetData', ['Hour_Categories', currentRecId]));
     }),
 
     // v7.15: managed tables for the Transfer Certificate setup screens.
@@ -1498,7 +1595,7 @@ permissions[user.Username] = {
           setData(prev => ({ ...prev, leaving_reasons: [] }));
           resolve();
         })
-        .getSheetData('Leaving_Reasons', '');
+        .getSheetData(...tokenArgs('getSheetData', ['Leaving_Reasons', '']));
     }),
 
     new Promise((resolve) => {
@@ -1511,7 +1608,7 @@ permissions[user.Username] = {
           setData(prev => ({ ...prev, countries: [] }));
           resolve();
         })
-        .getSheetData('Countries', '');
+        .getSheetData(...tokenArgs('getSheetData', ['Countries', '']));
     }),
 
     new Promise((resolve) => {
@@ -1524,7 +1621,7 @@ permissions[user.Username] = {
           setData(prev => ({ ...prev, rec_names: [] }));
           resolve();
         })
-        .getSheetData('RECNames', '');
+        .getSheetData(...tokenArgs('getSheetData', ['RECNames', '']));
     }),
     
     new Promise((resolve) => {
@@ -1537,7 +1634,7 @@ permissions[user.Username] = {
           setError('Failed to load student data: ' + err.message);
           resolve();
         })
-        .getStudentData(currentRecId);
+        .getStudentData(...tokenArgs('getStudentData', [currentRecId]));
     }),
 
     // v7.10: Transfer_Certificates (empty until the first deactivation) and
@@ -1552,7 +1649,7 @@ permissions[user.Username] = {
           setData(prev => ({ ...prev, transfer_certificates: [] }));
           resolve();
         })
-        .getTransferCertificates(currentRecId);
+        .getTransferCertificates(...tokenArgs('getTransferCertificates', [currentRecId]));
     }),
 
     new Promise((resolve) => {
@@ -1565,7 +1662,7 @@ permissions[user.Username] = {
           setRecNames([]);
           resolve();
         })
-        .getRecNames();
+        .getRecNames(...tokenArgs('getRecNames', []));
     }),
     
 ]).finally(() => {
@@ -1625,6 +1722,40 @@ permissions[user.Username] = {
        // }
       //}, [isAuthenticated, showWelcome]);
 
+      // v7.30: shared by fresh login and refresh-restore — same fields,
+      // same state, so a restored session behaves exactly like a login.
+      // A restore goes straight to the dashboard (no welcome screen).
+      const restoreLoginSession = (user, withWelcome) => {
+        // v7.31: a successful login/restore lifts the expired-session
+        // block before refreshData below fires its calls.
+        sessionExpiredBlock = false;
+        const userRecId = user.REC_ID || '';
+        const userPerms = {
+          [user.Username]: {
+            allowedTabs: user.allowedTabs ? user.allowedTabs.split(',').map(t => t.trim()) : [],
+            student_delete: user.student_delete === 'Yes',
+            canDeleteUsers: user.canDeleteUsers === 'Yes',
+            canQueryAttendance: user.canQueryAttendance === 'Yes',
+            canDownload: user.canDownload === 'Yes',
+            canAmendSIRN: user.canAmendSIRN === 'Yes',
+            canCorrectAttendance: user.canCorrectAttendance === 'Yes',
+            REC_ID: userRecId,
+            UserType: user.UserType || ''
+          }
+        };
+        setUsername(user.Username);
+        setUserPermissions(userPerms);
+        setTeacherName(user.Teacher_Name);
+        setRecInfo({ REC_Name: user.REC_Name || '', LB_Name: user.LB_Name || '' });
+        setCanDeleteStudent(user.student_delete === 'Yes');
+        setPermissionsLoaded(true);
+        setIsAuthenticated(true);
+        setShowWelcome(!!withWelcome);
+        setError('');
+        setExpandedSections({ reports: false });
+        refreshData(userRecId);
+      };
+
      const handleLogin = (e) => {
   e.preventDefault();
   if (!username || !password) {
@@ -1636,38 +1767,13 @@ permissions[user.Username] = {
   google.script.run
     .withSuccessHandler(result => {
       if (result.success) {
-        const userRecId = result.user.REC_ID || '';
-        
-        // Store permissions
-        const userPerms = {
-          [result.user.Username]: {
-            allowedTabs: result.user.allowedTabs ? result.user.allowedTabs.split(',').map(t => t.trim()) : [],
-            student_delete: result.user.student_delete === 'Yes',
-            canDeleteUsers: result.user.canDeleteUsers === 'Yes',
-            canQueryAttendance: result.user.canQueryAttendance === 'Yes',
-            canDownload: result.user.canDownload === 'Yes',
-            canAmendSIRN: result.user.canAmendSIRN === 'Yes',
-            canCorrectAttendance: result.user.canCorrectAttendance === 'Yes',
-            REC_ID: userRecId,
-             UserType: result.user.UserType || ''   // 👈 ADD THIS
-          }
-        };
-        
-        setUserPermissions(userPerms);
-        setTeacherName(result.user.Teacher_Name);
-        setRecInfo({ REC_Name: result.user.REC_Name || '', LB_Name: result.user.LB_Name || '' });
-        setCanDeleteStudent(result.user.student_delete === 'Yes');
-        setPermissionsLoaded(true);
-        setIsAuthenticated(true);
-        setShowWelcome(true);
-        setError('');
-        
-  // Add this line to reset the sidebar on every login:
-        setExpandedSections({ reports: false }); 
-
-        // ✅ REC_ID pass karo refreshData mein
-        refreshData(userRecId);  // ← CHANGE: REC_ID pass karo
-        
+        // v7.30: keep the login token in sessionStorage only — a refresh
+        // keeps the session, closing the tab ends it. An old GS returns
+        // no token; proceed exactly as today, with no token attached.
+        if (result.token) saveSessionToken(result.token);
+        sessionExpiredRef.current = false;
+        setSessionExpiredNotice(false);
+        restoreLoginSession(result.user, true);
       } else {
         setError(result.message);
       }
@@ -1679,6 +1785,35 @@ permissions[user.Username] = {
     })
     .authenticateUser(username, password);
 };
+      // v7.30: re-login from the expired-session popup. Same login call,
+      // but it restores the session WITHOUT the welcome screen and closes
+      // the popup, so the user carries on where they left off.
+      const handleRelogin = (e) => {
+        e.preventDefault();
+        if (!username || !password) {
+          setError('Username and password are required');
+          return;
+        }
+        setIsLoading(true);
+        google.script.run
+          .withSuccessHandler(result => {
+            if (result.success) {
+              if (result.token) saveSessionToken(result.token);
+              sessionExpiredRef.current = false;
+              setSessionExpiredNotice(false);
+              restoreLoginSession(result.user, false);
+            } else {
+              setError(result.message);
+            }
+            setIsLoading(false);
+          })
+          .withFailureHandler(err => {
+            setError('Login failed: ' + err.message);
+            setIsLoading(false);
+          })
+          .authenticateUser(username, password);
+      };
+
 
       const handleAdd = async (table, newItem) => {
   if (table === 'teacher_assignments') {
@@ -1763,6 +1898,12 @@ permissions[user.Username] = {
       };
 
       const handleLogout = () => {
+        // v7.30: cancel this device's token on the server; a failure
+        // (old GS, offline) never blocks logging out locally.
+        try { const t = getSessionToken(); if (t) runGAS('logout', t).catch(function () {}); } catch (e) {}
+        clearSessionToken();
+        sessionExpiredRef.current = false;
+        setSessionExpiredNotice(false);
         setIsLoading(true);
         setTimeout(() => {
           setIsAuthenticated(false);
@@ -1820,6 +1961,23 @@ permissions[user.Username] = {
       };
 
       // Auto-clear success message after 5 seconds
+    // v7.30: an expired session mid-work opens the re-login popup and
+    // keeps everything on screen (data, open form, report choices) —
+    // logging in again resumes where the user left off. The dashboard
+    // stays mounted behind the popup, so no work is lost. Fires once
+    // per expiry; a fresh login resets the guard.
+    useEffect(() => {
+      if (!error || error.indexOf('Session expired') === -1) return;
+      if (!isAuthenticated || sessionExpiredRef.current) return;
+      sessionExpiredRef.current = true;
+      // v7.31: clear the dead token AND block later protected calls
+      // until re-login succeeds (see the runGAS/refreshData guards).
+      markSessionExpired();
+      setPassword('');
+      setSessionExpiredNotice(true);
+      setError('');
+    }, [error, isAuthenticated]);
+
       useEffect(() => {
         if (successMessage) {
           const timer = setTimeout(() => {
@@ -1828,6 +1986,13 @@ permissions[user.Username] = {
           return () => clearTimeout(timer);
         }
       }, [successMessage]);
+
+      // v7.31: recId comes from the session/user row
+      // (userPermissions[username].REC_ID), not the typed login
+      // password, which is empty after a refresh-restore (P-UI-4).
+      // The password prefix remains only as a fallback when the row
+      // carries no REC_ID, preserving fresh-login/old-GS behaviour.
+      const sessionRecId = userPermissions[username]?.REC_ID || (password || '').split('-')[0];
 
       if (!isAuthenticated) {
   return (
@@ -2472,7 +2637,7 @@ activeTab === 'qr_management' ? (
       setSuccessMessage={setSuccessMessage}
       setError={setError}
       username={username}
-      recId={(password || '').split('-')[0]}
+      recId={sessionRecId}
     />
   ) : (
     <TableManager
@@ -2501,7 +2666,7 @@ activeTab === 'qr_management' ? (
       setError={setError}
       username={username}
       userPermissions={userPermissions}
-      recId={(password || '').split('-')[0]}
+      recId={sessionRecId}
     />
   )
 ) : (
@@ -2516,6 +2681,35 @@ activeTab === 'qr_management' ? (
               </div>
             )}
           </section>
+          {/* v7.31: expired-session re-login popup, rendered in App scope
+              where sessionExpiredNotice/handleRelogin/handleLogout live
+              (P-UI-1/P-UI-2). It overlays the dashboard, so on-screen
+              work is kept while the user logs in again. */}
+          {sessionExpiredNotice && (
+            <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
+              <div className="card p-6 max-w-md w-full">
+                <h3 className="text-lg font-semibold mb-4">Session expired — please log in again</h3>
+                <p className="text-gray-600 dark:text-gray-400 mb-4">Your 12-hour session ended. Log in again to continue — your work on this screen is kept.</p>
+                {error && <div className="notification error">{error}</div>}
+                <form onSubmit={handleRelogin}>
+                  <div className="space-y-5">
+                    <div className="form-field">
+                      <label htmlFor="relogin-username">Username</label>
+                      <input type="text" value={username} onChange={e => setUsername(e.target.value)} required placeholder="Username" className="form-input" id="relogin-username" />
+                    </div>
+                    <div className="form-field">
+                      <label htmlFor="relogin-password">Password</label>
+                      <input type="password" value={password} onChange={e => setPassword(e.target.value)} required placeholder="Password" className="form-input" id="relogin-password" />
+                    </div>
+                    <button type="submit" disabled={isLoading} className={`w-full py-3 rounded-lg text-white font-semibold ${isLoading ? 'opacity-75 cursor-not-allowed' : ''}`} style={{ background: 'var(--primary-color)' }}>
+                      {isLoading ? 'Authenticating...' : 'Log in again'}
+                    </button>
+                  </div>
+                </form>
+                <button type="button" onClick={handleLogout} className="btn-outline w-full mt-3">Log out instead</button>
+              </div>
+            </div>
+          )}
         </div>
       );
     }
@@ -2902,6 +3096,25 @@ const editingRow = visibleUsers[editingIndex];
         // v7.24: keep the row as stored, for the no-changes check in
         // handleSubmit.
         setOpenedRawRow(item);
+        // v7.30: the Users table no longer carries Password (the server
+        // strips it), so fetch this one user's password for the form.
+        // Fails quietly on an old GS — the form then keeps the row's
+        // password when it has one, else the REC prefix to type after.
+        if (item.Username) fetchUserPasswordForEdit(item.Username, function (pw) {
+          setFormData(function (prev) {
+            const cur = String((prev && prev.Password) || '');
+            const prefix = (prev && prev.REC_ID ? String(prev.REC_ID) : '') + '-';
+            if (prev && prev.Username === item.Username && (!cur || cur === prefix)) return { ...prev, Password: pw };
+            return prev;
+          });
+          setFormSnapshot(function (prev) {
+            if (!prev || prev.Username !== item.Username) return prev;
+            const cur = String(prev.Password || '');
+            const prefix = (prev.REC_ID ? String(prev.REC_ID) : '') + '-';
+            if (!cur || cur === prefix) return { ...prev, Password: pw };
+            return prev;
+          });
+        });
       };
 
 
@@ -3406,10 +3619,12 @@ const editingRow = visibleUsers[editingIndex];
 </div>
           ) : (
             <div className="table-container max-h-[600px]">
+              {/* v7.31: the Users table view has no Password column
+                  (P-UI-3); the Add/Edit form keeps its Password field. */}
               <table className="min-w-full">
                 <thead className="sticky-header">
                   <tr>
-                   {tableConfigs[table].fields.flatMap(s => s.fields).map(field => (
+                   {tableConfigs[table].fields.flatMap(s => s.fields).filter(field => field.name !== 'Password').map(field => (
   <th key={field.name}>
     {field.name.replace('_', ' ')}
   </th>
@@ -3422,7 +3637,7 @@ const editingRow = visibleUsers[editingIndex];
     .filter(item => item.Username !== 'superadmin')
     .map((item, index) => (
       <tr key={index}>
-                      {tableConfigs[table].fields.flatMap(s => s.fields).map(field => (
+                      {tableConfigs[table].fields.flatMap(s => s.fields).filter(field => field.name !== 'Password').map(field => (
                         <td key={field.name}>
                           {field.name === 'StartTime' || field.name === 'EndTime' 
                             ? formatTimeDisplay(item[field.name])
@@ -10537,16 +10752,7 @@ const handleAddClassMapping = async (e) => {
         setFormErrors(prev => ({ ...prev, [name]: '' }));
       };
 
-   const getDayOfWeek = (dateStr) => {
-  if (!dateStr) return '';
-  const parts = String(dateStr).split('-');
-  if (parts.length === 3) {
-    const date = new Date(parts[0], parts[1] - 1, parts[2]);
-    return ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][date.getDay()];
-  }
-  const date = new Date(dateStr);
-  return ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][date.getDay()];
-};
+   // v7.31: getDayOfWeek removed with the dead Day field (its only use).
 
 
       const parseDDMMMYYYYToDate = (dateStr) => {
@@ -10691,7 +10897,10 @@ const prevPermClassOptions_ = (username) => {
               // Edit it stays the single select it has always been.
               { name: 'Class_Section', type: editingIndex !== null ? 'select' : 'select-multiple', options: prevPermClassOptions_(formData.Username), required: true, placeholder: 'Select class' },
               { name: 'Allowed_Date', type: 'date', required: true, placeholder: 'Select date' },
-              { name: 'Day', type: 'text', disabled: true, placeholder: 'Day' },
+              // v7.31: no Day field — the real Previous_Date_Permissions
+              // sheet has no Day column (Username, Allowed_Date,
+              // Password, REC_ID, Attendance_Type, Granted_At,
+              // Expires_At, Class_Section), so it was dead.
               { name: 'Password', type: 'text', required: true, placeholder: 'Enter password' },
               { name: 'Attendance_Type', type: 'select', options: ['Both', 'Normal', 'Episodic'], required: true, placeholder: 'Select attendance type' },
 
@@ -11353,6 +11562,25 @@ if (table === 'hour_categories' && Array.isArray(formData.Applicable_Classes)) {
         setFormData(newFormData);
         setFormSnapshot(JSON.parse(JSON.stringify(newFormData)));
         setIsStdIdEditable(false);
+        // v7.30: the Users table no longer carries Password (the server
+        // strips it), so fetch this one user's password for the form.
+        // Fails quietly on an old GS — the form then keeps the row's
+        // password when it has one, else the REC prefix to type after.
+        if (table === 'users' && item.Username) fetchUserPasswordForEdit(item.Username, function (pw) {
+          setFormData(function (prev) {
+            const cur = String((prev && prev.Password) || '');
+            const prefix = (prev && prev.REC_ID ? String(prev.REC_ID) : '') + '-';
+            if (prev && prev.Username === item.Username && (!cur || cur === prefix)) return { ...prev, Password: pw };
+            return prev;
+          });
+          setFormSnapshot(function (prev) {
+            if (!prev || prev.Username !== item.Username) return prev;
+            const cur = String(prev.Password || '');
+            const prefix = (prev.REC_ID ? String(prev.REC_ID) : '') + '-';
+            if (!cur || cur === prefix) return { ...prev, Password: pw };
+            return prev;
+          });
+        });
       };
 
     const handleDeleteClick = (table, index, rowNumber) => {
@@ -11411,9 +11639,8 @@ if (name === 'Class' && table === 'class_sections' && subTab === 'class_sections
   setFormData(prev => ({ ...prev, Section: '' }));
 }
 
-        if (name === 'Allowed_Date' && table === 'previous_date_permissions') {
-          setFormData(prev => ({ ...prev, Day: getDayOfWeek(value) }));
-        }
+        // v7.31: Allowed_Date no longer sets a Day value (no Day
+        // column/field — see previous_date_permissions config).
         if (name === 'Username' && table === 'previous_date_permissions') {
           // v7.25: on Add the class field is a multi-select (an array);
           // on Edit it stays a single value.
@@ -12673,6 +12900,7 @@ if (table === 'class_terms' && field.name === 'Term_ID') {
               </div>
             </div>
           )}
+          {/* v7.31: the expired-session re-login popup lives in App scope (its state/handlers are App's); it was misplaced here in v7.30 and crashed every TableManager tab (P-UI-1/P-UI-2). */}
         </div>
       );
     }
